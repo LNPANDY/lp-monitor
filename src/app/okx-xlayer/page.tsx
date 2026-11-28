@@ -168,8 +168,8 @@ function calcPoolPlan(
 
   // 用 V3 精确公式计算实际双币价值占比（展示方向下：主流币 = quote，RWA = base）
   const sNow = Math.sqrt(pNow);
-  const sLow = Math.sqrt(Math.max(1e-18, displayPriceLow));
-  const sHigh = Math.sqrt(Math.max(sNow * 1.00001, displayPriceHigh));
+  const sLow = Math.sqrt(Math.max(1e-18, Math.min(pNow * 0.99999, displayPriceLow)));
+  const sHigh = Math.sqrt(Math.max(pNow * 1.00001, displayPriceHigh));
   const quoteTerm = Math.max(0, sNow - sLow); // 主流币价值比例项（按 L=1）
   const baseTerm = Math.max(0, (1 / sNow - 1 / sHigh) * pNow); // RWA 价值比例项（按 L=1）
   const totTerm = quoteTerm + baseTerm || 1;
@@ -204,9 +204,6 @@ function calcPoolPlan(
   const estDailyTotalUncappedUsd = estDailyLpUsd + estDailyOkxUncappedUsd;
 
   // 触及上界（全变主流币）与触及下界（全变 RWA）相对开仓 HODL 的精确单次 IL（$）
-  const Lnorm = capitalUsd / Math.max(1e-12, totTerm * sNow);
-  // 上界价 displayPriceHigh 时：LP 全变主流币 = Lnorm * (sHigh - sLow) * sNow? 精确：
-  // 设初始 base0 = Lnorm * (1/sNow - 1/sHigh), quote0 = Lnorm * (sNow - sLow), 以 quote 计总价值 = capitalUsd
   const Lq = capitalUsd / Math.max(1e-12, quoteTerm + baseTerm);
   const base0 = Lq * (1 / sNow - 1 / sHigh);
   const quote0 = Lq * (sNow - sLow);
