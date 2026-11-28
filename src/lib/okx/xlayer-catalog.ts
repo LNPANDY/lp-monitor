@@ -72,6 +72,8 @@ export const RWA_YAHOO_TICKERS: Record<string, { ticker: string; market: "US" | 
   JD: { ticker: "JD", market: "US" },
   TTWO: { ticker: "TTWO", market: "US" },
   MA: { ticker: "MA", market: "US" },
+  SPCX: { ticker: "SPCX", market: "US" },
+  ANT: { ticker: "ANT", market: "US" },
   TCENT: { ticker: "0700.HK", market: "HK" },
   XIAO: { ticker: "1810.HK", market: "HK" },
   MEIT: { ticker: "3690.HK", market: "HK" },

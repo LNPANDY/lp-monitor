@@ -819,7 +819,7 @@ export default function OkxXLayerPage() {
                                 </div>
                               ) : (
                                 <span className="text-[10px] text-slate-500">
-                                  {pool.tag === "RWA" ? "Pre-IPO" : "—"}
+                                  {pool.tag === "RWA" ? "暂无报价" : "—"}
                                 </span>
                               )}
                             </td>
