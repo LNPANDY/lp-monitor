@@ -39,6 +39,7 @@ const STABLE_SYMBOLS = new Set([
   "USDC.E",
   "USDBC",
   "USDT",
+  "USDT0",
   "DAI",
   "USDS",
   "BOLD",
@@ -53,13 +54,18 @@ const STABLE_SYMBOLS = new Set([
 const BINANCE_SYMBOL_ALIASES: Record<string, string> = {
   ETH: "ETHUSDT",
   WETH: "ETHUSDT",
+  XETH: "ETHUSDT",
   STETH: "ETHUSDT",
   WBTC: "BTCUSDT",
   BTC: "BTCUSDT",
+  XBTC: "BTCUSDT",
   CBBTC: "BTCUSDT",
   TBTC: "BTCUSDT",
   SOL: "SOLUSDT",
   WSOL: "SOLUSDT",
+  XSOL: "SOLUSDT",
+  PAXG: "PAXGUSDT",
+  PAXGY: "PAXGUSDT",
   BNB: "BNBUSDT",
   WBNB: "BNBUSDT",
   POL: "POLUSDT",
@@ -402,9 +408,31 @@ export async function ensurePositionCostBasis(
   const token1Lower = params.token1.toLowerCase();
   const npmLower = params.npm.toLowerCase();
 
-  // 无 Blockscout 的链：若还没有台账，自动落一条首次快照
+  // 无 Blockscout 的链：若还没有台账，自动落一条首次快照；若已有快照但某侧历史价曾因缺别名归零，则自动补全修复
   if (!baseUrl) {
-    if (existing) return existing;
+    if (existing) {
+      const missingP0 = existing.entryAmt0 > 0 && existing.entryPrice0Usd <= 0;
+      const missingP1 = existing.entryAmt1 > 0 && existing.entryPrice1Usd <= 0;
+      if (existing.source === "snapshot" && (missingP0 || missingP1)) {
+        const ts = existing.entryTimestamp || params.fallbackCreatedMs || now;
+        const [p0, p1] = await Promise.all([
+          missingP0 ? fetchHistoricalUsdPrice(params.symbol0, ts) : Promise.resolve(existing.entryPrice0Usd),
+          missingP1 ? fetchHistoricalUsdPrice(params.symbol1, ts) : Promise.resolve(existing.entryPrice1Usd),
+        ]);
+        if ((missingP0 && p0 > 0) || (missingP1 && p1 > 0)) {
+          const healed: PositionCostBasis = {
+            ...existing,
+            entryPrice0Usd: p0,
+            entryPrice1Usd: p1,
+            entryValueUsd: existing.entryAmt0 * p0 + existing.entryAmt1 * p1,
+            updatedAt: new Date(now).toISOString(),
+          };
+          upsertCostBasis(healed);
+          return healed;
+        }
+      }
+      return existing;
+    }
     if (
       params.fallbackAmt0 !== undefined &&
       params.fallbackAmt1 !== undefined &&

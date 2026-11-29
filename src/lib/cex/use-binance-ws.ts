@@ -324,13 +324,13 @@ export function useBinanceRealtime() {
         if (up === "W0G" || up === "0G") {
           return quotesBySymbol["0GUSDT"]?.price ?? quotesBySymbol["0GUSDC"]?.price ?? 0;
         }
-        if (up === "WETH" || up === "ETH") {
+        if (up === "WETH" || up === "ETH" || up === "XETH") {
           return quotesBySymbol["ETHUSDT"]?.price ?? quotesBySymbol["ETHUSDC"]?.price ?? 0;
         }
-        if (up === "WBTC" || up === "BTC" || up === "CBBTC") {
+        if (up === "WBTC" || up === "BTC" || up === "CBBTC" || up === "XBTC") {
           return quotesBySymbol["BTCUSDT"]?.price ?? quotesBySymbol["WBTCUSDT"]?.price ?? 0;
         }
-        if (up === "SOL") {
+        if (up === "SOL" || up === "WSOL" || up === "XSOL") {
           return quotesBySymbol["SOLUSDT"]?.price ?? quotesBySymbol["SOLUSDC"]?.price ?? 0;
         }
         if (up === "LINK") {

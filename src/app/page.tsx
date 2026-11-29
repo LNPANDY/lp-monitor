@@ -258,15 +258,23 @@ function inferTokenDecimals(tokenAddr: string, symbol?: string): number {
   if (
     addr === "0x1f3aa82227281ca364bfb3d253b0f1af1da6473e" ||
     addr === "0x1217bfe6c773eec6cc4a38b5dc45b92292b6e189" ||
+    addr === "0x4ae46a509f6b1d9056937ba4500cb143933d2dc8" ||
     sym.includes("USDC") ||
-    sym.includes("USDT")
+    sym.includes("USDT") ||
+    sym.includes("USDG")
   ) {
     return 6;
   }
   if (addr === "0x0555e30da8f98308edb960aa94c0db47230d2b9c" || sym.includes("BTC")) {
     return 8;
   }
-  if (addr === "0x2b269f9deb4804c5a4bd97e4d951c775beaa0cc5" || sym === "SOL" || sym === "WSOL") {
+  if (
+    addr === "0x2b269f9deb4804c5a4bd97e4d951c775beaa0cc5" ||
+    addr === "0x505000008de8748dbd4422ff4687a4fc9beba15b" ||
+    sym === "SOL" ||
+    sym === "WSOL" ||
+    sym === "XSOL"
+  ) {
     return 9;
   }
   return 18;
@@ -306,8 +314,8 @@ function computePositionHoldings(
     BigInt(p.last_liquidity) > 0n
   ) {
     try {
-      const dec0 = inferTokenDecimals(p.token0, sym0);
-      const dec1 = inferTokenDecimals(p.token1, sym1);
+      const dec0 = inferDisplayTokenDecimals(p.token0, sym0, p.token0_decimals);
+      const dec1 = inferDisplayTokenDecimals(p.token1, sym1, p.token1_decimals);
       const sqrtCurrent = tickToSqrtPriceX96(p.last_current_tick);
       const sqrtA = tickToSqrtPriceX96(p.tick_lower);
       const sqrtB = tickToSqrtPriceX96(p.tick_upper);
@@ -2870,8 +2878,13 @@ function PositionCard({
           const hasCostBasis = !!cb && (cb.entryValueUsd > 0 || cb.entryAmt0 > 0 || cb.entryAmt1 > 0);
           const entryAmt0 = cb?.entryAmt0 ?? 0;
           const entryAmt1 = cb?.entryAmt1 ?? 0;
+          const entryMissingPrice =
+            !!cb &&
+            cb.source !== "manual" &&
+            ((cb.entryAmt0 > 0 && cb.entryPrice0Usd <= 0) ||
+              (cb.entryAmt1 > 0 && cb.entryPrice1Usd <= 0));
           const entryValUsd =
-            cb && cb.entryValueUsd > 0
+            cb && cb.entryValueUsd > 0 && !entryMissingPrice
               ? cb.entryValueUsd
               : cb
                 ? cb.entryAmt0 * (cb.entryPrice0Usd || p0Usd) + cb.entryAmt1 * (cb.entryPrice1Usd || p1Usd)

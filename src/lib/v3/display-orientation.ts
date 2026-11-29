@@ -32,6 +32,7 @@ const STABLE_SYMBOLS = new Set([
   "LUSD",
   "PYUSD",
   "USDBC",
+  "USDG",
   "USD+",
 ]);
 
@@ -40,7 +41,7 @@ export function isStableTokenSymbol(symbol?: string | null): boolean {
   if (!symbol) return false;
   const norm = symbol.trim().toUpperCase();
   if (STABLE_SYMBOLS.has(norm)) return true;
-  if (norm.startsWith("USDC") || norm.startsWith("USDT")) return true;
+  if (norm.startsWith("USDC") || norm.startsWith("USDT") || norm.startsWith("USDG")) return true;
   return false;
 }
 
@@ -166,8 +167,10 @@ export function inferDisplayTokenDecimals(
   if (
     addr === "0x1f3aa82227281ca364bfb3d253b0f1af1da6473e" ||
     addr === "0x1217bfe6c773eec6cc4a38b5dc45b92292b6e189" ||
+    addr === "0x4ae46a509f6b1d9056937ba4500cb143933d2dc8" ||
     sym.includes("USDC") ||
-    sym.includes("USDT")
+    sym.includes("USDT") ||
+    sym.includes("USDG")
   ) {
     return 6;
   }
@@ -179,8 +182,10 @@ export function inferDisplayTokenDecimals(
   }
   if (
     addr === "0x2b269f9deb4804c5a4bd97e4d951c775beaa0cc5" ||
+    addr === "0x505000008de8748dbd4422ff4687a4fc9beba15b" ||
     sym === "SOL" ||
-    sym === "WSOL"
+    sym === "WSOL" ||
+    sym === "XSOL"
   ) {
     return 9;
   }
