@@ -1,4 +1,5 @@
 import { ok, fail, getBody } from "@/lib/api";
+import { getDb } from "@/lib/db";
 import {
   fetchAllActivePositionFees,
   invalidatePositionFeesCache,
@@ -6,10 +7,7 @@ import {
   syncPositionPnlNow,
 } from "@/lib/monitor/position-fees";
 import { saveManualCostBasis } from "@/lib/monitor/position-pnl";
-import {
-  fetchOkxAccountRewards,
-  setOkxBoostAccountId,
-} from "@/lib/okx/xliquidity-rewards";
+import { setManualPoolClaimedOkxBonus } from "@/lib/okx/xliquidity-rewards";
 
 export const dynamic = "force-dynamic";
 
@@ -25,7 +23,7 @@ export async function GET(req: Request) {
   }
 }
 
-/** 支持链上重查成本台账、手动校准开仓成本/已领手续费/OKX 奖励基准，以及重置计息起点。 */
+/** 支持链上重查成本台账、手动校准开仓成本/已领手续费/单池已领 OKX 奖励，以及重置计息起点。 */
 export async function POST(req: Request) {
   const b = await getBody<{
     action?: string;
@@ -37,8 +35,9 @@ export async function POST(req: Request) {
     claimedFees1?: number;
     claimedFeesUsd?: number;
     entryTimestamp?: number;
-    okxAccountId?: string;
-    okxBonusCurrentUsd?: number;
+    okxInvestmentId?: number;
+    okxPoolClaimedUsd?: number;
+    okxBonusManualUsd?: number;
   }>(req).catch(() => ({} as any));
 
   const posId = Number(b.positionId);
@@ -60,19 +59,24 @@ export async function POST(req: Request) {
     }
 
     if (b.action === "save_cost_basis") {
-      if (b.okxAccountId !== undefined) {
-        const cleanAcc = String(b.okxAccountId || "").trim();
-        if (cleanAcc && !/^[0-9a-fA-F-]{16,64}$/.test(cleanAcc)) {
-          return fail("OKX Account ID 格式无效（应为 UUID）", 400);
-        }
-        setOkxBoostAccountId(cleanAcc);
-      }
-
-      let liveOkxTotalRewardUsd: number | undefined;
-      if (b.okxBonusCurrentUsd !== undefined || b.okxAccountId !== undefined) {
-        const okxSnap = await fetchOkxAccountRewards({ force: true });
-        if (okxSnap.configured && !okxSnap.error) {
-          liveOkxTotalRewardUsd = okxSnap.totalRewardUsd;
+      if (
+        b.okxPoolClaimedUsd !== undefined &&
+        Number.isFinite(b.okxPoolClaimedUsd) &&
+        b.okxInvestmentId &&
+        Number(b.okxInvestmentId) > 0
+      ) {
+        const db = getDb();
+        const wRow = db
+          .prepare(
+            `SELECT w.address FROM positions p JOIN wallets w ON w.id = p.wallet_id WHERE p.id = ?`
+          )
+          .get(posId) as { address: string } | undefined;
+        if (wRow?.address) {
+          setManualPoolClaimedOkxBonus(
+            wRow.address,
+            Number(b.okxInvestmentId),
+            Number(b.okxPoolClaimedUsd) || 0
+          );
         }
       }
 
@@ -85,9 +89,8 @@ export async function POST(req: Request) {
         claimedFees1: Number(b.claimedFees1) || 0,
         claimedFeesUsd: b.claimedFeesUsd !== undefined ? Number(b.claimedFeesUsd) || 0 : undefined,
         entryTimestamp: b.entryTimestamp ? Number(b.entryTimestamp) : undefined,
-        okxBonusCurrentUsd:
-          b.okxBonusCurrentUsd !== undefined ? Number(b.okxBonusCurrentUsd) || 0 : undefined,
-        liveOkxTotalRewardUsd,
+        okxBonusManualUsd:
+          b.okxBonusManualUsd !== undefined ? Number(b.okxBonusManualUsd) || 0 : undefined,
       });
       invalidatePositionFeesCache();
       const data = await fetchAllActivePositionFees({ force: true });

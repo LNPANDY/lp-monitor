@@ -1,18 +1,30 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import useSWR, { mutate } from "swr";
 import { fetcher, authHeaders, short, fmtFull } from "@/components/util";
 import { api, Field } from "@/components/form";
 import { EditableRow } from "@/components/editable-row";
 import { toast } from "@/components/toast";
 
-type ConfigTab = "all" | "wallets" | "chains" | "dexes" | "staking" | "cex" | "notify";
+type ConfigTab = "all" | "okx" | "wallets" | "chains" | "dexes" | "staking" | "cex" | "notify";
 
 export default function ConfigPage() {
   const [activeTab, setActiveTab] = useState<ConfigTab>("all");
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab") as ConfigTab | null;
+    if (
+      tab &&
+      ["all", "okx", "wallets", "chains", "dexes", "staking", "cex", "notify"].includes(tab)
+    ) {
+      setActiveTab(tab);
+    }
+  }, []);
+
   const tabs: Array<{ key: ConfigTab; label: string }> = [
     { key: "all", label: "全部配置" },
+    { key: "okx", label: "🎁 OKX API" },
     { key: "wallets", label: "👛 监控钱包" },
     { key: "chains", label: "⛓️ 链与 RPC" },
     { key: "dexes", label: "🦄 DEX 合约" },
@@ -27,7 +39,7 @@ export default function ConfigPage() {
         <div>
           <h1 className="text-lg font-bold text-ink">系统配置中心</h1>
           <p className="text-xs text-ink-soft">
-            管理多链 RPC、DEX 路由、LP 质押池、监控钱包与币安报价映射
+            管理 OKX Web3 API、多链 RPC、DEX 路由、LP 质押池、监控钱包与币安报价映射
           </p>
         </div>
         <div className="flex flex-wrap gap-1 rounded-xl border border-white/[0.08] bg-surface-card/90 p-1">
@@ -49,6 +61,7 @@ export default function ConfigPage() {
       </div>
 
       <IoSection />
+      {(activeTab === "all" || activeTab === "okx") && <OkxApiSection />}
       {(activeTab === "all" || activeTab === "wallets") && <WalletsSection />}
       {(activeTab === "all" || activeTab === "chains") && <ChainsSection />}
       {(activeTab === "all" || activeTab === "dexes") && <DexesSection />}
@@ -1350,6 +1363,374 @@ function NotifySection() {
           </div>
         ))}
       </div>
+    </section>
+  );
+}
+
+/* ============ OKX Web3 Open API v6 (X Layer 单池奖励) ============ */
+interface OkxPoolRewardItemUi {
+  investmentId: number;
+  investmentName: string;
+  platformName: string;
+  analysisPlatformId: string;
+  poolAddress: string;
+  tokenIds: string[];
+  unclaimedUsd: number;
+  claimedUsd: number;
+  totalUsd: number;
+  tokens: { symbol: string; amount: number; usd: number; address: string }[];
+}
+
+interface OkxWalletPoolsResultUi {
+  configured: boolean;
+  walletAddress: string;
+  platformsDiscovered: { platformName: string; analysisPlatformId: string; isLp: boolean }[];
+  pools: OkxPoolRewardItemUi[];
+  updatedAt: string;
+  error?: string;
+}
+
+interface OkxRewardsStatusResp {
+  configured: boolean;
+  apiKeyMasked: string;
+  hasSecretKey: boolean;
+  hasPassphrase: boolean;
+  xlayerWallets: string[];
+  walletsResults: OkxWalletPoolsResultUi[];
+  testError?: string | null;
+}
+
+function OkxApiSection() {
+  const { data, mutate: reload } = useSWR<OkxRewardsStatusResp>(
+    "/api/okx-xlayer/rewards",
+    fetcher
+  );
+  const [apiKey, setApiKey] = useState("");
+  const [secretKey, setSecretKey] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [testWallet, setTestWallet] = useState("");
+  const [busy, setBusy] = useState<"save" | "test" | "clear" | null>(null);
+  const [results, setResults] = useState<OkxWalletPoolsResultUi[] | null>(null);
+  const [errMsg, setErrMsg] = useState("");
+
+  async function saveAndTest() {
+    setErrMsg("");
+    setBusy("save");
+    try {
+      const payload: Record<string, any> = { action: "save_keys" };
+      if (apiKey.trim()) payload.apiKey = apiKey.trim();
+      if (secretKey.trim()) payload.secretKey = secretKey.trim();
+      if (passphrase.trim()) payload.passphrase = passphrase.trim();
+      if (testWallet.trim()) payload.walletAddress = testWallet.trim();
+      const res: OkxRewardsStatusResp = await api("/api/okx-xlayer/rewards", "POST", payload);
+      setApiKey("");
+      setSecretKey("");
+      setPassphrase("");
+      setResults(res.walletsResults ?? []);
+      reload(res, false);
+      mutate("/api/position-fees");
+      if (res.testError) {
+        setErrMsg(res.testError);
+        toast.error(`凭证已保存，但拉取失败：${res.testError}`);
+      } else {
+        const totalPools = (res.walletsResults ?? []).reduce((s, r) => s + r.pools.length, 0);
+        toast.success(
+          totalPools > 0
+            ? `OKX API 已保存并拉取成功，发现 ${totalPools} 个 LP 池`
+            : "OKX API 凭证已保存并校验通过"
+        );
+      }
+    } catch (e: any) {
+      setErrMsg(e.message || "保存失败");
+      toast.error(e.message || "保存失败");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function testOnly() {
+    setErrMsg("");
+    setBusy("test");
+    try {
+      const payload: Record<string, any> = { action: "test" };
+      if (testWallet.trim()) payload.walletAddress = testWallet.trim();
+      const res: OkxRewardsStatusResp = await api("/api/okx-xlayer/rewards", "POST", payload);
+      setResults(res.walletsResults ?? []);
+      reload(res, false);
+      mutate("/api/position-fees");
+      if (res.testError) {
+        setErrMsg(res.testError);
+        toast.error(`测试拉取失败：${res.testError}`);
+      } else {
+        const totalPools = (res.walletsResults ?? []).reduce((s, r) => s + r.pools.length, 0);
+        toast.success(`拉取成功：发现 ${totalPools} 个 X Layer LP 池`);
+      }
+    } catch (e: any) {
+      setErrMsg(e.message || "测试拉取失败");
+      toast.error(e.message || "测试拉取失败");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function clearKeys() {
+    setErrMsg("");
+    setBusy("clear");
+    try {
+      await api("/api/okx-xlayer/rewards", "POST", { action: "clear_keys" });
+      setApiKey("");
+      setSecretKey("");
+      setPassphrase("");
+      setResults(null);
+      reload();
+      mutate("/api/position-fees");
+      toast.success("已清空 OKX Web3 API 凭证");
+    } catch (e: any) {
+      toast.error(e.message || "清空失败");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const wallets = data?.xlayerWallets ?? [];
+
+  return (
+    <section className="card p-4 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-sm font-semibold text-ink">
+              🎁 OKX Web3 Open API v6（X Layer 单池奖励实时同步）
+            </h2>
+            <span className={data?.configured ? "tag-ok" : "tag-muted"}>
+              {data?.configured ? `已配置 (${data.apiKeyMasked})` : "未配置"}
+            </span>
+          </div>
+          <p className="text-xs text-ink-soft">
+            调用官方 OnchainOS DeFi API v6（<code>platform/list</code> +{" "}
+            <code>platform/detail</code>），自动发现 X Layer 上的 Uniswap V3/V4 LP 协议并排除
+            Aave/Morpho 等非 LP 质押，按池子 <code>investmentId</code> 独立识别每个池的{" "}
+            <strong>OKX 奖励金</strong> 并并入主面板真实收益（凭证仅存于本机 SQLite，前端不回显明文）。
+          </p>
+        </div>
+        {data?.configured && (
+          <button
+            type="button"
+            className="btn-ghost btn-xs text-rose-300"
+            disabled={busy !== null}
+            onClick={clearKeys}
+          >
+            {busy === "clear" ? "清空中…" : "清空凭证"}
+          </button>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-4">
+        <Field label="OK-ACCESS-KEY (API Key)">
+          <input
+            type="text"
+            className="input font-mono text-xs"
+            autoComplete="off"
+            placeholder={
+              data?.apiKeyMasked
+                ? `已配置 ${data.apiKeyMasked}（留空保持不变）`
+                : "粘贴 OKX Web3 API Key"
+            }
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+          />
+        </Field>
+        <Field label="Secret Key">
+          <input
+            type="password"
+            className="input font-mono text-xs"
+            autoComplete="new-password"
+            placeholder={
+              data?.hasSecretKey ? "已配置（留空保持不变）" : "粘贴 Secret Key"
+            }
+            value={secretKey}
+            onChange={(e) => setSecretKey(e.target.value)}
+          />
+        </Field>
+        <Field label="OK-ACCESS-PASSPHRASE">
+          <input
+            type="password"
+            className="input font-mono text-xs"
+            autoComplete="new-password"
+            placeholder={
+              data?.hasPassphrase ? "已配置（留空保持不变）" : "粘贴 Passphrase"
+            }
+            value={passphrase}
+            onChange={(e) => setPassphrase(e.target.value)}
+          />
+        </Field>
+        <Field label="测试钱包地址（可选，默认用已启用 X Layer 钱包）">
+          <input
+            type="text"
+            className="input font-mono text-xs"
+            placeholder={wallets[0] ? `默认 ${short(wallets[0])}` : "0x..."}
+            value={testWallet}
+            onChange={(e) => setTestWallet(e.target.value)}
+          />
+        </Field>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-[11px] text-ink-soft">
+          {wallets.length > 0 ? (
+            <span>
+              已检测到 {wallets.length} 个启用的 X Layer 钱包：
+              {wallets.map((w) => (
+                <code key={w} className="ml-1.5 text-ink">
+                  {short(w)}
+                </code>
+              ))}
+            </span>
+          ) : (
+            <span className="text-amber-300/90">
+              尚未添加启用的 X Layer (196) 监控钱包，可先在上方填测试钱包地址或在「👛 监控钱包」添加。
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            className="btn-primary text-xs"
+            disabled={busy !== null}
+            onClick={saveAndTest}
+          >
+            {busy === "save" ? "保存并测试中…" : "💾 保存并测试拉取"}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost text-xs"
+            disabled={busy !== null || !data?.configured}
+            onClick={testOnly}
+          >
+            {busy === "test" ? "拉取中…" : "🧪 仅测试拉取"}
+          </button>
+        </div>
+      </div>
+
+      {errMsg && (
+        <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          ⚠️ {errMsg}
+        </div>
+      )}
+
+      {results && (
+        <div className="space-y-3 pt-1">
+          {results.length === 0 ? (
+            <div className="rounded-lg border border-white/[0.08] bg-surface-raised/40 px-3 py-2.5 text-xs text-ink-soft">
+              没有可测试的 X Layer 钱包地址。请在上方输入一个钱包地址或在「👛 监控钱包」中添加 X Layer 钱包。
+            </div>
+          ) : (
+            results.map((wr) => (
+              <div
+                key={wr.walletAddress}
+                className="rounded-xl border border-white/[0.08] bg-surface-raised/40 p-3 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono font-semibold text-ink">
+                      {wr.walletAddress}
+                    </span>
+                    <span className="text-[11px] text-ink-soft">
+                      发现 {wr.pools.length} 个 LP 池
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {wr.platformsDiscovered.map((pl) => (
+                      <span
+                        key={`${pl.analysisPlatformId}-${pl.platformName}`}
+                        className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                          pl.isLp
+                            ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                            : "border-white/10 bg-white/[0.04] text-ink-muted line-through"
+                        }`}
+                        title={
+                          pl.isLp
+                            ? `LP 协议 (analysisPlatformId=${pl.analysisPlatformId})：纳入单池统计`
+                            : `非 LP 质押协议 (analysisPlatformId=${pl.analysisPlatformId})：已自动过滤，不串账`
+                        }
+                      >
+                        {pl.platformName}
+                        {pl.isLp ? " · LP" : " · 已过滤"}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                {wr.error ? (
+                  <p className="text-xs text-rose-300">❌ 拉取错误：{wr.error}</p>
+                ) : wr.pools.length === 0 ? (
+                  <p className="text-xs text-ink-soft">
+                    该钱包当前未在 X Layer LP 协议下返回活跃池子。
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-white/[0.08] text-[11px] text-ink-soft">
+                          <th className="py-1.5 pr-3">池子 / 协议</th>
+                          <th className="py-1.5 pr-3">investmentId</th>
+                          <th className="py-1.5 pr-3">仓位 Token ID</th>
+                          <th className="py-1.5 pr-3">待领 OKX 奖励</th>
+                          <th className="py-1.5 pr-3">已领累计</th>
+                          <th className="py-1.5 text-right">单池合计</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.05] font-mono">
+                        {wr.pools.map((pool) => (
+                          <tr key={`${pool.investmentId}-${pool.poolAddress}`}>
+                            <td className="py-2 pr-3 font-sans">
+                              <div className="font-semibold text-ink">
+                                {pool.investmentName || `Pool #${pool.investmentId}`}
+                              </div>
+                              <div className="text-[10.5px] text-ink-soft">
+                                {pool.platformName}
+                                {pool.poolAddress && (
+                                  <span className="ml-1.5 font-mono" title={pool.poolAddress}>
+                                    {short(pool.poolAddress)}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-2 pr-3 text-amber-200">{pool.investmentId}</td>
+                            <td className="py-2 pr-3 text-ink-soft">
+                              {pool.tokenIds.length > 0
+                                ? pool.tokenIds.map((t) => `#${t}`).join(", ")
+                                : "—"}
+                            </td>
+                            <td className="py-2 pr-3">
+                              <div className="text-amber-300 font-semibold">
+                                ${pool.unclaimedUsd.toFixed(2)}
+                              </div>
+                              {pool.tokens.length > 0 && (
+                                <div className="text-[10px] text-ink-soft">
+                                  {pool.tokens
+                                    .map((t) => `${t.amount.toFixed(4)} ${t.symbol}`)
+                                    .join(" + ")}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2 pr-3 text-ink-soft">
+                              ${pool.claimedUsd.toFixed(2)}
+                            </td>
+                            <td className="py-2 text-right font-semibold text-emerald-300">
+                              ${pool.totalUsd.toFixed(2)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      )}
     </section>
   );
 }

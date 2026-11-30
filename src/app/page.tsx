@@ -447,8 +447,9 @@ export default function DashboardPage() {
     entryValueUsd: number;
     claimedFees0: number;
     claimedFees1: number;
-    okxAccountId?: string;
-    okxBonusCurrentUsd?: number;
+    okxInvestmentId?: number;
+    okxPoolClaimedUsd?: number;
+    okxBonusManualUsd?: number;
   }) {
     const r = await fetch("/api/position-fees", {
       method: "POST",
@@ -2387,8 +2388,9 @@ function PositionCard({
     entryValueUsd: number;
     claimedFees0: number;
     claimedFees1: number;
-    okxAccountId?: string;
-    okxBonusCurrentUsd?: number;
+    okxInvestmentId?: number;
+    okxPoolClaimedUsd?: number;
+    okxBonusManualUsd?: number;
   }) => Promise<void> | void;
   binanceRt?: UseBinanceRealtimeReturn;
   highlight?: boolean;
@@ -2404,8 +2406,7 @@ function PositionCard({
   const [cbEntryUsd, setCbEntryUsd] = useState("");
   const [cbClaimed0, setCbClaimed0] = useState("");
   const [cbClaimed1, setCbClaimed1] = useState("");
-  const [cbOkxAccountId, setCbOkxAccountId] = useState("");
-  const [cbOkxBonusUsd, setCbOkxBonusUsd] = useState("");
+  const [cbOkxInputUsd, setCbOkxInputUsd] = useState("");
   const inRange = p.last_in_range === 1;
   // 若 Merkl ZiaVault 扫描已发现该 tokenId 在质押金库内，即使 DB source 尚未刷完也立即识别为质押中
   const isStaked = p.source === "staking" || !!rewardEst;
@@ -2993,8 +2994,15 @@ function PositionCard({
             setCbEntryUsd(entryValUsd > 0 ? entryValUsd.toFixed(2) : curPosUsd.toFixed(2));
             setCbClaimed0(claimed0 > 0 ? String(Number(claimed0.toFixed(8))) : "0");
             setCbClaimed1(claimed1 > 0 ? String(Number(claimed1.toFixed(8))) : "0");
-            setCbOkxAccountId(feeMetrics.okxAccountId || "");
-            setCbOkxBonusUsd(okxBonusUsd > 0 ? okxBonusUsd.toFixed(2) : "");
+            if (feeMetrics.okxBonusSource === "okx_v6_pool" && feeMetrics.okxInvestmentId) {
+              setCbOkxInputUsd(
+                (feeMetrics.okxBonusClaimedUsd ?? 0) > 0
+                  ? (feeMetrics.okxBonusClaimedUsd ?? 0).toFixed(2)
+                  : "0"
+              );
+            } else {
+              setCbOkxInputUsd(okxBonusUsd > 0 ? okxBonusUsd.toFixed(2) : "");
+            }
             setEditCostOpen((v) => !v);
           };
 
@@ -3161,34 +3169,67 @@ function PositionCard({
                 </div>
                 {isXLayerPos && (
                   <div className="flex flex-wrap items-center justify-between gap-1 text-ink-soft">
-                    <span className="font-sans flex items-center gap-1">
+                    <span className="font-sans flex items-center gap-1 flex-wrap">
                       <span>🎁 OKX 活动奖励</span>
-                      {feeMetrics.okxBonusSource === "live_auto" ? (
-                        <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1 text-[9px] text-amber-200">
-                          实时同步
-                        </span>
+                      {feeMetrics.okxBonusSource === "okx_v6_pool" ? (
+                        <>
+                          <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1 text-[9px] text-amber-200">
+                            OKX单池实时
+                          </span>
+                          {feeMetrics.okxInvestmentId ? (
+                            <span
+                              className="rounded border border-white/10 bg-white/[0.04] px-1 font-mono text-[9px] text-ink-muted"
+                              title={`OKX 池子：${feeMetrics.okxPoolName || ""} (investmentId: ${feeMetrics.okxInvestmentId})`}
+                            >
+                              id:{feeMetrics.okxInvestmentId}
+                            </span>
+                          ) : null}
+                        </>
+                      ) : feeMetrics.okxApiError ? (
+                        <a
+                          href="/config?tab=okx"
+                          title={feeMetrics.okxApiError}
+                          className="rounded border border-rose-400/35 bg-rose-500/15 px-1 text-[9px] text-rose-200 hover:bg-rose-500/25"
+                        >
+                          OKX API 异常
+                        </a>
+                      ) : !feeMetrics.okxApiConfigured ? (
+                        <>
+                          {feeMetrics.okxBonusSource === "manual" && (
+                            <span className="rounded border border-white/15 bg-white/5 px-1 text-[9px] text-slate-300">
+                              手动
+                            </span>
+                          )}
+                          <a
+                            href="/config?tab=okx"
+                            className="rounded border border-amber-400/30 bg-amber-500/10 px-1 text-[9px] text-amber-200 hover:bg-amber-500/20"
+                          >
+                            去配置 OKX API
+                          </a>
+                        </>
                       ) : feeMetrics.okxBonusSource === "manual" ? (
                         <span className="rounded border border-white/15 bg-white/5 px-1 text-[9px] text-slate-300">
                           手动
                         </span>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={openCostEditor}
-                          className="rounded border border-amber-400/30 bg-amber-500/10 px-1 text-[9px] text-amber-200 hover:bg-amber-500/20"
-                        >
-                          {feeMetrics.okxAccountConfigured ? "设当前奖励以锚定" : "绑定 Account ID"}
-                        </button>
+                        <span className="rounded border border-white/10 bg-white/[0.04] px-1 text-[9px] text-ink-muted">
+                          暂无池奖励
+                        </span>
                       )}
                     </span>
                     <span className="text-right">
-                      {feeMetrics.okxAccountConfigured && (
+                      {feeMetrics.okxBonusSource === "okx_v6_pool" && (
                         <span
                           className="text-[9.5px] text-ink-muted"
-                          title={`OKX X-Liquidity 账户总计：累计 $${(feeMetrics.okxAccountTotalUsd ?? 0).toFixed(2)}（当前可领 $${(feeMetrics.okxAccountClaimableUsd ?? 0).toFixed(2)}）${feeMetrics.okxActivePhaseName ? ` · 当前活动：${feeMetrics.okxActivePhaseName}` : ""}`}
+                          title={`单池 ${feeMetrics.okxPoolName || ""} (id:${feeMetrics.okxInvestmentId}) · 待领 $${(feeMetrics.okxBonusUnclaimedUsd ?? 0).toFixed(2)} · 已领 $${(feeMetrics.okxBonusClaimedUsd ?? 0).toFixed(2)}${(feeMetrics.okxPoolPositionCount ?? 1) > 1 ? ` · 同池 ${feeMetrics.okxPoolPositionCount} 仓按流动性占比拆分（池总 $${(feeMetrics.okxPoolTotalUsd ?? 0).toFixed(2)}）` : ""}`}
                         >
-                          账户可领 {fmtUsd(feeMetrics.okxAccountClaimableUsd ?? 0)} / 累计{" "}
-                          {fmtUsd(feeMetrics.okxAccountTotalUsd ?? 0)}
+                          {(feeMetrics.okxBonusClaimedUsd ?? 0) > 0
+                            ? `已领 ${fmtUsd(feeMetrics.okxBonusClaimedUsd ?? 0)} · `
+                            : ""}
+                          待领 {fmtUsd(feeMetrics.okxBonusUnclaimedUsd ?? 0)}
+                          {(feeMetrics.okxPoolPositionCount ?? 1) > 1
+                            ? ` · 池总 ${fmtUsd(feeMetrics.okxPoolTotalUsd ?? 0)}/${feeMetrics.okxPoolPositionCount}仓`
+                            : ""}
                         </span>
                       )}
                       <span className={`ml-1.5 font-semibold ${okxBonusUsd > 0 ? "text-amber-300" : "text-ink-muted"}`}>
@@ -3286,33 +3327,32 @@ function PositionCard({
                       />
                     </label>
                     {isXLayerPos && (
-                      <>
-                        <label className="space-y-0.5 col-span-2">
-                          <span className="text-[10px] text-amber-200/90">
-                            OKX Account ID (UUID · 绑定后自动实时同步奖励)
-                          </span>
-                          <input
-                            type="text"
-                            placeholder="如 6BDF7C9C-69CF-4A44-B629-2A948665B204"
-                            value={cbOkxAccountId}
-                            onChange={(e) => setCbOkxAccountId(e.target.value)}
-                            className="w-full rounded border border-amber-400/30 bg-black/30 px-1.5 py-1 font-mono text-[11px] text-ink"
-                          />
-                        </label>
-                        <label className="space-y-0.5">
-                          <span className="text-[10px] text-amber-200/90">
-                            本仓当前 OKX 奖励 (USD)
-                          </span>
-                          <input
-                            type="number"
-                            step="any"
-                            placeholder="如 8.16（保存自动锚定增量）"
-                            value={cbOkxBonusUsd}
-                            onChange={(e) => setCbOkxBonusUsd(e.target.value)}
-                            className="w-full rounded border border-amber-400/30 bg-black/30 px-1.5 py-1 font-mono text-[11px] text-ink"
-                          />
-                        </label>
-                      </>
+                      <label className="space-y-0.5">
+                        <span className="text-[10px] text-amber-200/90 flex items-center justify-between gap-1">
+                          {feeMetrics.okxBonusSource === "okx_v6_pool" && feeMetrics.okxInvestmentId ? (
+                            <span>本池已领 OKX 补录 (USD · id:{feeMetrics.okxInvestmentId})</span>
+                          ) : (
+                            <>
+                              <span>本仓手动 OKX 奖励 (USD)</span>
+                              <a href="/config?tab=okx" className="underline text-amber-300">
+                                配置自动拉取
+                              </a>
+                            </>
+                          )}
+                        </span>
+                        <input
+                          type="number"
+                          step="any"
+                          placeholder={
+                            feeMetrics.okxBonusSource === "okx_v6_pool"
+                              ? "待领已实时同步，此处仅补录已领"
+                              : "如 10.31"
+                          }
+                          value={cbOkxInputUsd}
+                          onChange={(e) => setCbOkxInputUsd(e.target.value)}
+                          className="w-full rounded border border-amber-400/30 bg-black/30 px-1.5 py-1 font-mono text-[11px] text-ink"
+                        />
+                      </label>
                     )}
                     <div className="flex items-end gap-1">
                       <button
@@ -3321,6 +3361,22 @@ function PositionCard({
                         onClick={async () => {
                           setFeeBusy(true);
                           try {
+                            const okxPayload = isXLayerPos
+                              ? feeMetrics.okxBonusSource === "okx_v6_pool" && feeMetrics.okxInvestmentId
+                                ? {
+                                    okxInvestmentId: feeMetrics.okxInvestmentId,
+                                    okxPoolClaimedUsd:
+                                      cbOkxInputUsd.trim() !== ""
+                                        ? Number(cbOkxInputUsd) || 0
+                                        : undefined,
+                                  }
+                                : {
+                                    okxBonusManualUsd:
+                                      cbOkxInputUsd.trim() !== ""
+                                        ? Number(cbOkxInputUsd) || 0
+                                        : undefined,
+                                  }
+                              : {};
                             await onSaveCostBasis?.({
                               positionId: p.id,
                               entryAmt0: Number(cbEntry0) || 0,
@@ -3328,15 +3384,7 @@ function PositionCard({
                               entryValueUsd: Number(cbEntryUsd) || 0,
                               claimedFees0: Number(cbClaimed0) || 0,
                               claimedFees1: Number(cbClaimed1) || 0,
-                              ...(isXLayerPos
-                                ? {
-                                    okxAccountId: cbOkxAccountId.trim(),
-                                    okxBonusCurrentUsd:
-                                      cbOkxBonusUsd.trim() !== ""
-                                        ? Number(cbOkxBonusUsd) || 0
-                                        : undefined,
-                                  }
-                                : {}),
+                              ...okxPayload,
                             });
                             setEditCostOpen(false);
                           } finally {

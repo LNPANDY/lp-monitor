@@ -32,9 +32,12 @@ import {
   type PositionCostBasis,
 } from "./position-pnl";
 import {
-  fetchOkxAccountRewards,
-  type OkxAccountRewardsSnapshot,
+  fetchOkxV6XLayerPoolRewards,
+  getOkxWeb3Credentials,
+  type OkxPoolRewardItem,
+  type OkxWalletPoolsRewardsResult,
 } from "../okx/xliquidity-rewards";
+import { OKX_XLAYER_POOLS } from "../okx/xlayer-catalog";
 
 const Q128 = 1n << 128n;
 const MASK256 = (1n << 256n) - 1n;
@@ -104,15 +107,17 @@ export interface PositionFeeMetrics {
   elapsedHours: number;
   /** 真实开仓成本与累计已领手续费台账（链上自动追溯 / 快照 / 手动校准） */
   costBasis: PositionCostBasis | null;
-  /** X Layer OKX Boost 活动奖励（归属本仓的实时累计值，USD） */
+  /** X Layer OKX Boost 活动奖励（归属本仓的实时累计值 = 已领 + 待领，USD） */
   okxBonusUsd?: number;
-  okxBonusSource?: "live_auto" | "manual" | "none";
-  okxAccountConfigured?: boolean;
-  okxAccountId?: string;
-  okxAccountClaimableUsd?: number;
-  okxAccountTotalUsd?: number;
-  okxActivePhaseName?: string | null;
-  okxActivePhaseEndMs?: number | null;
+  okxBonusUnclaimedUsd?: number;
+  okxBonusClaimedUsd?: number;
+  okxInvestmentId?: number;
+  okxPoolName?: string;
+  okxPoolPositionCount?: number;
+  okxPoolTotalUsd?: number;
+  okxBonusSource?: "okx_v6_pool" | "manual" | "none";
+  okxApiConfigured?: boolean;
+  okxApiError?: string;
   updatedAt: string;
   error?: string;
 }
@@ -469,10 +474,23 @@ export async function fetchAllActivePositionFees(opts?: {
     .all() as ActivePosRow[];
 
   const out: Record<number, PositionFeeMetrics> = {};
-  const hasXLayer = rows.some((r) => Number(r.chain_id) === 196);
-  const okxRewards: OkxAccountRewardsSnapshot | null = hasXLayer
-    ? await fetchOkxAccountRewards({ force: opts?.force })
-    : null;
+  const xlayerWallets = Array.from(
+    new Set(
+      rows
+        .filter((r) => Number(r.chain_id) === 196 && /^0x[0-9a-fA-F]{40}$/.test(r.wallet_address || ""))
+        .map((r) => r.wallet_address.toLowerCase())
+    )
+  );
+  const okxCredsConfigured = getOkxWeb3Credentials().configured;
+  const okxRewardsByWallet = new Map<string, OkxWalletPoolsRewardsResult>();
+  if (xlayerWallets.length > 0 && okxCredsConfigured) {
+    const results = await Promise.all(
+      xlayerWallets.map((w) => fetchOkxV6XLayerPoolRewards(w, { force: opts?.force }))
+    );
+    for (const res of results) {
+      okxRewardsByWallet.set(res.walletAddress.toLowerCase(), res);
+    }
+  }
 
   await Promise.all(
     rows.map(async (r) => {
@@ -607,12 +625,6 @@ export async function fetchAllActivePositionFees(opts?: {
           } catch {}
         }
 
-        const isXLayer = Number(r.chain_id) === 196;
-        const liveOkxTotalRewardUsd =
-          isXLayer && okxRewards && okxRewards.configured && !okxRewards.error
-            ? okxRewards.totalRewardUsd
-            : undefined;
-
         // 并行拉取：池子实时成交量 + 真实开仓成本与已领手续费台账
         const [vol, costBasis] = await Promise.all([
           fetchDexScreenerVolume(r.chain_id, poolIdOrAddr),
@@ -632,7 +644,6 @@ export async function fetchAllActivePositionFees(opts?: {
             fallbackAmt0,
             fallbackAmt1,
             fallbackCreatedMs: parseSqliteUtcMs(r.created_at),
-            liveOkxTotalRewardUsd,
             forceResync: feesJustCollected,
           }),
         ]);
@@ -646,22 +657,6 @@ export async function fetchAllActivePositionFees(opts?: {
         const estHourlyFeeUsd = estDailyFeeUsd !== null ? estDailyFeeUsd / 24 : null;
         const estDailyFee6hUsd =
           vol.volume6hUsd !== null ? vol.volume6hUsd * 4 * feeRate * activeLShare : null;
-
-        let okxBonusUsd = 0;
-        let okxBonusSource: "live_auto" | "manual" | "none" = "none";
-        if (isXLayer) {
-          if (
-            liveOkxTotalRewardUsd !== undefined &&
-            costBasis &&
-            costBasis.okxBonusBaselineUsd >= 0
-          ) {
-            okxBonusUsd = Math.max(0, liveOkxTotalRewardUsd - costBasis.okxBonusBaselineUsd);
-            okxBonusSource = "live_auto";
-          } else if (costBasis && costBasis.okxBonusManualUsd > 0) {
-            okxBonusUsd = costBasis.okxBonusManualUsd;
-            okxBonusSource = "manual";
-          }
-        }
 
         out[r.id] = {
           positionId: r.id,
@@ -685,18 +680,6 @@ export async function fetchAllActivePositionFees(opts?: {
           feeSinceMs: effectiveSinceMs,
           elapsedHours,
           costBasis,
-          ...(isXLayer
-            ? {
-                okxBonusUsd,
-                okxBonusSource,
-                okxAccountConfigured: okxRewards?.configured ?? false,
-                okxAccountId: okxRewards?.accountId ?? "",
-                okxAccountClaimableUsd: okxRewards?.claimableRewardUsd ?? 0,
-                okxAccountTotalUsd: okxRewards?.totalRewardUsd ?? 0,
-                okxActivePhaseName: okxRewards?.activeLpPhaseName ?? null,
-                okxActivePhaseEndMs: okxRewards?.activeLpPhaseEndMs ?? null,
-              }
-            : {}),
           updatedAt: new Date(nowMs).toISOString(),
         };
       } catch (e: any) {
@@ -728,6 +711,96 @@ export async function fetchAllActivePositionFees(opts?: {
       }
     })
   );
+
+  // X Layer 单池 OKX 奖励归属后处理（按 tokenId -> poolAddress -> 目录 investmentId 三级精准匹配；同池多仓按流动性比例拆分）
+  if (xlayerWallets.length > 0) {
+    const catalogPoolToInvId = new Map<string, number>();
+    for (const p of OKX_XLAYER_POOLS) {
+      if (p.poolAddress) catalogPoolToInvId.set(p.poolAddress.toLowerCase(), p.investmentId);
+    }
+
+    const matchPoolForRow = (
+      r: ActivePosRow,
+      pools: OkxPoolRewardItem[]
+    ): OkxPoolRewardItem | null => {
+      const tid = String(r.token_id);
+      const poolLower = (r.pool || "").toLowerCase();
+      const byTokenId = pools.find((p) => p.tokenIds.includes(tid));
+      if (byTokenId) return byTokenId;
+      if (poolLower) {
+        const byAddr = pools.find((p) => p.poolAddress && p.poolAddress === poolLower);
+        if (byAddr) return byAddr;
+        const knownInvId = catalogPoolToInvId.get(poolLower);
+        if (knownInvId) {
+          const byInv = pools.find((p) => p.investmentId === knownInvId);
+          if (byInv) return byInv;
+        }
+      }
+      return null;
+    };
+
+    const grouped = new Map<
+      string,
+      { pool: OkxPoolRewardItem; members: { posId: number; liq: bigint }[] }
+    >();
+
+    for (const r of rows) {
+      if (Number(r.chain_id) !== 196) continue;
+      const m = out[r.id];
+      if (!m) continue;
+      const walletLower = (r.wallet_address || "").toLowerCase();
+      const walletRes = okxRewardsByWallet.get(walletLower);
+      const matched =
+        walletRes && walletRes.configured && !walletRes.error
+          ? matchPoolForRow(r, walletRes.pools)
+          : null;
+
+      if (matched) {
+        const gKey = `${walletLower}:${matched.investmentId}`;
+        let entry = grouped.get(gKey);
+        if (!entry) {
+          entry = { pool: matched, members: [] };
+          grouped.set(gKey, entry);
+        }
+        let liq = 0n;
+        try {
+          liq = BigInt(m.positionLiquidity || "0");
+        } catch {}
+        entry.members.push({ posId: r.id, liq });
+      } else {
+        const manualUsd = m.costBasis?.okxBonusManualUsd ?? 0;
+        m.okxApiConfigured = okxCredsConfigured;
+        if (walletRes?.error) m.okxApiError = walletRes.error;
+        if (manualUsd > 0) {
+          m.okxBonusUsd = manualUsd;
+          m.okxBonusSource = "manual";
+        } else {
+          m.okxBonusUsd = 0;
+          m.okxBonusSource = "none";
+        }
+      }
+    }
+
+    for (const { pool, members } of grouped.values()) {
+      const totalLiq = members.reduce((acc, x) => acc + x.liq, 0n);
+      const count = members.length;
+      for (const member of members) {
+        const m = out[member.posId];
+        if (!m) continue;
+        const share =
+          totalLiq > 0n ? Number(member.liq) / Number(totalLiq) : 1 / Math.max(count, 1);
+        m.okxApiConfigured = true;
+        m.okxBonusSource = "okx_v6_pool";
+        m.okxInvestmentId = pool.investmentId;
+        m.okxPoolName = pool.investmentName;
+        m.okxPoolPositionCount = count;
+        m.okxPoolTotalUsd = pool.totalUsd;
+        m.okxBonusUnclaimedUsd = pool.unclaimedUsd * share;
+        m.okxBonusClaimedUsd = pool.claimedUsd * share;
+        m.okxBonusUsd = pool.totalUsd * share;
+      }
+    }
+  }
 
   cache.map = out;
   cache.fetchedAt = Date.now();

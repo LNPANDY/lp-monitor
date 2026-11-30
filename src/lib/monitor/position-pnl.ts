@@ -211,34 +211,14 @@ export function saveManualCostBasis(input: {
   claimedFees1: number;
   claimedFeesUsd?: number;
   entryTimestamp?: number;
-  /** 本仓当前已获得的 OKX 奖励（USD）：若已绑定 accountId 且提供 liveOkxTotalRewardUsd，则自动反推并锚定 baseline 实现后续全自动追踪 */
-  okxBonusCurrentUsd?: number;
-  liveOkxTotalRewardUsd?: number;
+  /** 可选：未配置 OKX API 时的手动单仓 OKX 奖励（USD） */
+  okxBonusManualUsd?: number;
 }): PositionCostBasis {
   const existing = getCostBasis(input.positionId);
-  let okxBonusBaselineUsd = existing?.okxBonusBaselineUsd ?? -1;
-  let okxBonusManualUsd = existing?.okxBonusManualUsd ?? 0;
-
-  if (input.okxBonusCurrentUsd !== undefined && Number.isFinite(input.okxBonusCurrentUsd)) {
-    const curBonus = Math.max(0, Number(input.okxBonusCurrentUsd) || 0);
-    okxBonusManualUsd = curBonus;
-    if (
-      input.liveOkxTotalRewardUsd !== undefined &&
-      Number.isFinite(input.liveOkxTotalRewardUsd) &&
-      input.liveOkxTotalRewardUsd >= 0
-    ) {
-      okxBonusBaselineUsd = Math.max(0, input.liveOkxTotalRewardUsd - curBonus);
-    } else {
-      okxBonusBaselineUsd = -1;
-    }
-  } else if (
-    okxBonusBaselineUsd < 0 &&
-    input.liveOkxTotalRewardUsd !== undefined &&
-    Number.isFinite(input.liveOkxTotalRewardUsd) &&
-    input.liveOkxTotalRewardUsd >= 0
-  ) {
-    okxBonusBaselineUsd = Math.max(0, input.liveOkxTotalRewardUsd - okxBonusManualUsd);
-  }
+  const okxBonusManualUsd =
+    input.okxBonusManualUsd !== undefined && Number.isFinite(input.okxBonusManualUsd)
+      ? Math.max(0, Number(input.okxBonusManualUsd) || 0)
+      : existing?.okxBonusManualUsd ?? 0;
 
   const next: PositionCostBasis = {
     positionId: input.positionId,
@@ -266,7 +246,7 @@ export function saveManualCostBasis(input: {
         : existing?.claimedFeesUsd || 0,
     lastSyncedBlock: existing?.lastSyncedBlock || 0,
     source: "manual",
-    okxBonusBaselineUsd,
+    okxBonusBaselineUsd: -1,
     okxBonusManualUsd,
     updatedAt: new Date().toISOString(),
   };
@@ -419,8 +399,6 @@ export interface SyncCostBasisParams {
   fallbackAmt0?: number;
   fallbackAmt1?: number;
   fallbackCreatedMs?: number;
-  /** 若为 X Layer 仓位且已绑定 OKX accountId，新建快照时自动将当前 totalRewardUsd 设为基线 */
-  liveOkxTotalRewardUsd?: number;
   forceResync?: boolean;
 }
 
@@ -503,12 +481,7 @@ export async function ensurePositionCostBasis(
         claimedFeesUsd: 0,
         lastSyncedBlock: 0,
         source: "snapshot",
-        okxBonusBaselineUsd:
-          params.chainId === 196 &&
-          params.liveOkxTotalRewardUsd !== undefined &&
-          params.liveOkxTotalRewardUsd >= 0
-            ? params.liveOkxTotalRewardUsd
-            : -1,
+        okxBonusBaselineUsd: -1,
         okxBonusManualUsd: 0,
         updatedAt: new Date(now).toISOString(),
       };
