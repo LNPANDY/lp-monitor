@@ -367,7 +367,7 @@ export default function OkxXLayerPage() {
       const bias =
         presetMode === "bias95"
           ? pool.majorSide !== "none"
-            ? pool.recommendedBiasPct
+            ? 95
             : 50
           : presetMode === "bias88"
             ? pool.majorSide !== "none"
@@ -1172,7 +1172,8 @@ export default function OkxXLayerPage() {
                     <div className="rounded-lg border border-white/10 bg-slate-900/90 p-2.5 text-[11px] space-y-1">
                       <div className="flex items-center justify-between">
                         <span className="text-slate-400">
-                          真实股市 ({activeSelected.pool.realStockTicker})
+                          {activeSelected.pool.realMarket === "CRYPTO" ? "现货参考" : "真实股市"} (
+                          {activeSelected.pool.realStockTicker})
                         </span>
                         <span
                           className={`font-mono font-bold ${
