@@ -31,6 +31,10 @@ import {
   recordFallbackClaimedFees,
   type PositionCostBasis,
 } from "./position-pnl";
+import {
+  fetchOkxAccountRewards,
+  type OkxAccountRewardsSnapshot,
+} from "../okx/xliquidity-rewards";
 
 const Q128 = 1n << 128n;
 const MASK256 = (1n << 256n) - 1n;
@@ -100,6 +104,15 @@ export interface PositionFeeMetrics {
   elapsedHours: number;
   /** 真实开仓成本与累计已领手续费台账（链上自动追溯 / 快照 / 手动校准） */
   costBasis: PositionCostBasis | null;
+  /** X Layer OKX Boost 活动奖励（归属本仓的实时累计值，USD） */
+  okxBonusUsd?: number;
+  okxBonusSource?: "live_auto" | "manual" | "none";
+  okxAccountConfigured?: boolean;
+  okxAccountId?: string;
+  okxAccountClaimableUsd?: number;
+  okxAccountTotalUsd?: number;
+  okxActivePhaseName?: string | null;
+  okxActivePhaseEndMs?: number | null;
   updatedAt: string;
   error?: string;
 }
@@ -456,6 +469,10 @@ export async function fetchAllActivePositionFees(opts?: {
     .all() as ActivePosRow[];
 
   const out: Record<number, PositionFeeMetrics> = {};
+  const hasXLayer = rows.some((r) => Number(r.chain_id) === 196);
+  const okxRewards: OkxAccountRewardsSnapshot | null = hasXLayer
+    ? await fetchOkxAccountRewards({ force: opts?.force })
+    : null;
 
   await Promise.all(
     rows.map(async (r) => {
@@ -590,6 +607,12 @@ export async function fetchAllActivePositionFees(opts?: {
           } catch {}
         }
 
+        const isXLayer = Number(r.chain_id) === 196;
+        const liveOkxTotalRewardUsd =
+          isXLayer && okxRewards && okxRewards.configured && !okxRewards.error
+            ? okxRewards.totalRewardUsd
+            : undefined;
+
         // 并行拉取：池子实时成交量 + 真实开仓成本与已领手续费台账
         const [vol, costBasis] = await Promise.all([
           fetchDexScreenerVolume(r.chain_id, poolIdOrAddr),
@@ -609,6 +632,7 @@ export async function fetchAllActivePositionFees(opts?: {
             fallbackAmt0,
             fallbackAmt1,
             fallbackCreatedMs: parseSqliteUtcMs(r.created_at),
+            liveOkxTotalRewardUsd,
             forceResync: feesJustCollected,
           }),
         ]);
@@ -622,6 +646,22 @@ export async function fetchAllActivePositionFees(opts?: {
         const estHourlyFeeUsd = estDailyFeeUsd !== null ? estDailyFeeUsd / 24 : null;
         const estDailyFee6hUsd =
           vol.volume6hUsd !== null ? vol.volume6hUsd * 4 * feeRate * activeLShare : null;
+
+        let okxBonusUsd = 0;
+        let okxBonusSource: "live_auto" | "manual" | "none" = "none";
+        if (isXLayer) {
+          if (
+            liveOkxTotalRewardUsd !== undefined &&
+            costBasis &&
+            costBasis.okxBonusBaselineUsd >= 0
+          ) {
+            okxBonusUsd = Math.max(0, liveOkxTotalRewardUsd - costBasis.okxBonusBaselineUsd);
+            okxBonusSource = "live_auto";
+          } else if (costBasis && costBasis.okxBonusManualUsd > 0) {
+            okxBonusUsd = costBasis.okxBonusManualUsd;
+            okxBonusSource = "manual";
+          }
+        }
 
         out[r.id] = {
           positionId: r.id,
@@ -645,6 +685,18 @@ export async function fetchAllActivePositionFees(opts?: {
           feeSinceMs: effectiveSinceMs,
           elapsedHours,
           costBasis,
+          ...(isXLayer
+            ? {
+                okxBonusUsd,
+                okxBonusSource,
+                okxAccountConfigured: okxRewards?.configured ?? false,
+                okxAccountId: okxRewards?.accountId ?? "",
+                okxAccountClaimableUsd: okxRewards?.claimableRewardUsd ?? 0,
+                okxAccountTotalUsd: okxRewards?.totalRewardUsd ?? 0,
+                okxActivePhaseName: okxRewards?.activeLpPhaseName ?? null,
+                okxActivePhaseEndMs: okxRewards?.activeLpPhaseEndMs ?? null,
+              }
+            : {}),
           updatedAt: new Date(nowMs).toISOString(),
         };
       } catch (e: any) {

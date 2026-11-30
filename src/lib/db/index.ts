@@ -350,6 +350,9 @@ function migrate(db: DB) {
   // dexes 表 SwapRouter 地址：代币兑换执行用（router02=struct 签名 / swaprouter=平铺签名，二者填其一）
   safeAddColumn(db, "dexes", "router02", "TEXT NOT NULL DEFAULT ''");
   safeAddColumn(db, "dexes", "swaprouter", "TEXT NOT NULL DEFAULT ''");
+  // position_cost_basis 表 OKX Boost 活动奖励追踪（支持按 OKX 账户 totalRewardUsd 自动增量同步 + 手动校准）
+  safeAddColumn(db, "position_cost_basis", "okx_bonus_baseline_usd", "REAL NOT NULL DEFAULT -1");
+  safeAddColumn(db, "position_cost_basis", "okx_bonus_manual_usd", "REAL NOT NULL DEFAULT 0");
 
   // push_states 重建迁移：加 entity_type 区分仓位/收藏池实体
   migratePushStatesEntityType(db);

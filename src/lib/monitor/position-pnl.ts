@@ -97,6 +97,10 @@ export interface PositionCostBasis {
   claimedFeesUsd: number;
   lastSyncedBlock: number;
   source: "onchain" | "snapshot" | "manual";
+  /** OKX 账户累计奖励基准线（>=0 时，本仓实时 OKX 奖励 = liveTotalRewardUsd - okxBonusBaselineUsd；-1 表示未绑定自动增量） */
+  okxBonusBaselineUsd: number;
+  /** 手动录入的 OKX 奖励（USD，未绑定 accountId 时的兜底值） */
+  okxBonusManualUsd: number;
   updatedAt: string;
 }
 
@@ -114,6 +118,8 @@ interface CostBasisDbRow {
   claimed_fees_usd: number;
   last_synced_block: number;
   source: string;
+  okx_bonus_baseline_usd?: number;
+  okx_bonus_manual_usd?: number;
   updated_at: string;
 }
 
@@ -132,6 +138,11 @@ function rowToModel(r: CostBasisDbRow): PositionCostBasis {
     claimedFeesUsd: Number(r.claimed_fees_usd) || 0,
     lastSyncedBlock: Number(r.last_synced_block) || 0,
     source: (r.source === "onchain" || r.source === "manual" ? r.source : "snapshot"),
+    okxBonusBaselineUsd:
+      r.okx_bonus_baseline_usd !== undefined && r.okx_bonus_baseline_usd !== null
+        ? Number(r.okx_bonus_baseline_usd)
+        : -1,
+    okxBonusManualUsd: Number(r.okx_bonus_manual_usd) || 0,
     updatedAt: r.updated_at || "",
   };
 }
@@ -151,8 +162,8 @@ export function upsertCostBasis(b: PositionCostBasis): void {
       (position_id, entry_tx_hash, entry_timestamp, entry_amt0, entry_amt1,
        entry_price0_usd, entry_price1_usd, entry_value_usd,
        claimed_fees0, claimed_fees1, claimed_fees_usd,
-       last_synced_block, source, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+       last_synced_block, source, okx_bonus_baseline_usd, okx_bonus_manual_usd, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
      ON CONFLICT(position_id) DO UPDATE SET
        entry_tx_hash=excluded.entry_tx_hash,
        entry_timestamp=excluded.entry_timestamp,
@@ -166,6 +177,8 @@ export function upsertCostBasis(b: PositionCostBasis): void {
        claimed_fees_usd=excluded.claimed_fees_usd,
        last_synced_block=excluded.last_synced_block,
        source=excluded.source,
+       okx_bonus_baseline_usd=excluded.okx_bonus_baseline_usd,
+       okx_bonus_manual_usd=excluded.okx_bonus_manual_usd,
        updated_at=datetime('now')`
   ).run(
     b.positionId,
@@ -180,7 +193,9 @@ export function upsertCostBasis(b: PositionCostBasis): void {
     b.claimedFees1,
     b.claimedFeesUsd,
     b.lastSyncedBlock,
-    b.source
+    b.source,
+    b.okxBonusBaselineUsd,
+    b.okxBonusManualUsd
   );
 }
 
@@ -196,8 +211,35 @@ export function saveManualCostBasis(input: {
   claimedFees1: number;
   claimedFeesUsd?: number;
   entryTimestamp?: number;
+  /** 本仓当前已获得的 OKX 奖励（USD）：若已绑定 accountId 且提供 liveOkxTotalRewardUsd，则自动反推并锚定 baseline 实现后续全自动追踪 */
+  okxBonusCurrentUsd?: number;
+  liveOkxTotalRewardUsd?: number;
 }): PositionCostBasis {
   const existing = getCostBasis(input.positionId);
+  let okxBonusBaselineUsd = existing?.okxBonusBaselineUsd ?? -1;
+  let okxBonusManualUsd = existing?.okxBonusManualUsd ?? 0;
+
+  if (input.okxBonusCurrentUsd !== undefined && Number.isFinite(input.okxBonusCurrentUsd)) {
+    const curBonus = Math.max(0, Number(input.okxBonusCurrentUsd) || 0);
+    okxBonusManualUsd = curBonus;
+    if (
+      input.liveOkxTotalRewardUsd !== undefined &&
+      Number.isFinite(input.liveOkxTotalRewardUsd) &&
+      input.liveOkxTotalRewardUsd >= 0
+    ) {
+      okxBonusBaselineUsd = Math.max(0, input.liveOkxTotalRewardUsd - curBonus);
+    } else {
+      okxBonusBaselineUsd = -1;
+    }
+  } else if (
+    okxBonusBaselineUsd < 0 &&
+    input.liveOkxTotalRewardUsd !== undefined &&
+    Number.isFinite(input.liveOkxTotalRewardUsd) &&
+    input.liveOkxTotalRewardUsd >= 0
+  ) {
+    okxBonusBaselineUsd = Math.max(0, input.liveOkxTotalRewardUsd - okxBonusManualUsd);
+  }
+
   const next: PositionCostBasis = {
     positionId: input.positionId,
     entryTxHash: existing?.entryTxHash || "",
@@ -224,6 +266,8 @@ export function saveManualCostBasis(input: {
         : existing?.claimedFeesUsd || 0,
     lastSyncedBlock: existing?.lastSyncedBlock || 0,
     source: "manual",
+    okxBonusBaselineUsd,
+    okxBonusManualUsd,
     updatedAt: new Date().toISOString(),
   };
   upsertCostBasis(next);
@@ -375,6 +419,8 @@ export interface SyncCostBasisParams {
   fallbackAmt0?: number;
   fallbackAmt1?: number;
   fallbackCreatedMs?: number;
+  /** 若为 X Layer 仓位且已绑定 OKX accountId，新建快照时自动将当前 totalRewardUsd 设为基线 */
+  liveOkxTotalRewardUsd?: number;
   forceResync?: boolean;
 }
 
@@ -457,6 +503,13 @@ export async function ensurePositionCostBasis(
         claimedFeesUsd: 0,
         lastSyncedBlock: 0,
         source: "snapshot",
+        okxBonusBaselineUsd:
+          params.chainId === 196 &&
+          params.liveOkxTotalRewardUsd !== undefined &&
+          params.liveOkxTotalRewardUsd >= 0
+            ? params.liveOkxTotalRewardUsd
+            : -1,
+        okxBonusManualUsd: 0,
         updatedAt: new Date(now).toISOString(),
       };
       upsertCostBasis(snap);
@@ -519,6 +572,8 @@ export async function ensurePositionCostBasis(
         claimedFeesUsd: 0,
         lastSyncedBlock: mintBlock,
         source: "onchain",
+        okxBonusBaselineUsd: existing?.okxBonusBaselineUsd ?? -1,
+        okxBonusManualUsd: existing?.okxBonusManualUsd ?? 0,
         updatedAt: new Date(now).toISOString(),
       };
     }

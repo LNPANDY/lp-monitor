@@ -447,6 +447,8 @@ export default function DashboardPage() {
     entryValueUsd: number;
     claimedFees0: number;
     claimedFees1: number;
+    okxAccountId?: string;
+    okxBonusCurrentUsd?: number;
   }) {
     const r = await fetch("/api/position-fees", {
       method: "POST",
@@ -2385,6 +2387,8 @@ function PositionCard({
     entryValueUsd: number;
     claimedFees0: number;
     claimedFees1: number;
+    okxAccountId?: string;
+    okxBonusCurrentUsd?: number;
   }) => Promise<void> | void;
   binanceRt?: UseBinanceRealtimeReturn;
   highlight?: boolean;
@@ -2400,6 +2404,8 @@ function PositionCard({
   const [cbEntryUsd, setCbEntryUsd] = useState("");
   const [cbClaimed0, setCbClaimed0] = useState("");
   const [cbClaimed1, setCbClaimed1] = useState("");
+  const [cbOkxAccountId, setCbOkxAccountId] = useState("");
+  const [cbOkxBonusUsd, setCbOkxBonusUsd] = useState("");
   const inRange = p.last_in_range === 1;
   // 若 Merkl ZiaVault 扫描已发现该 tokenId 在质押金库内，即使 DB source 尚未刷完也立即识别为质押中
   const isStaked = p.source === "staking" || !!rewardEst;
@@ -2870,9 +2876,12 @@ function PositionCard({
           const claimedSpotUsd = claimed0 * p0Usd + claimed1 * p1Usd;
           const claimedUsd = claimedSpotUsd > 0 ? claimedSpotUsd : (cb?.claimedFeesUsd ?? 0);
           const totalFeesUsd = claimedUsd + uncollectedUsd;
+          const isXLayerPos = Number(p.chain_id) === 196;
+          const okxBonusUsd = isXLayerPos ? (feeMetrics.okxBonusUsd ?? 0) : 0;
+          const totalYieldUsd = totalFeesUsd + okxBonusUsd;
 
-          // 当前总价值 = 当前仓位两币价值 + 已领取手续费 + 待领取手续费
-          const totalCurrentUsd = curPosUsd + claimedUsd + uncollectedUsd;
+          // 当前总价值 = 当前仓位两币价值 + 已领取手续费 + 待领取手续费 + OKX 活动奖励
+          const totalCurrentUsd = curPosUsd + claimedUsd + uncollectedUsd + okxBonusUsd;
 
           // 开仓时两币投入与开仓时总价值
           const hasCostBasis = !!cb && (cb.entryValueUsd > 0 || cb.entryAmt0 > 0 || cb.entryAmt1 > 0);
@@ -2890,12 +2899,12 @@ function PositionCard({
                 ? cb.entryAmt0 * (cb.entryPrice0Usd || p0Usd) + cb.entryAmt1 * (cb.entryPrice1Usd || p1Usd)
                 : 0;
 
-          // ① 真实总收益（U 本位）= (当前持仓 + 已领手续费 + 待领手续费) - 开仓时总价值
+          // ① 真实总收益（U 本位）= (当前持仓 + 已领手续费 + 待领手续费 + OKX 奖励) - 开仓时总价值
           const realPnlUsd = hasCostBasis && entryValUsd > 0 ? totalCurrentUsd - entryValUsd : null;
           const realPnlPct =
             realPnlUsd !== null && entryValUsd > 0 ? (realPnlUsd / entryValUsd) * 100 : null;
 
-          // ② 相对纯囤币净收益（vs HODL）= 当前总价值 - (开仓两币数量 × 现价) = 总手续费 - 无常损失 IL
+          // ② 相对纯囤币净收益（vs HODL）= 当前总价值 - (开仓两币数量 × 现价) = (总手续费 + OKX 奖励) - 无常损失 IL
           const hodlValUsd =
             hasCostBasis && (entryAmt0 > 0 || entryAmt1 > 0)
               ? entryAmt0 * p0Usd + entryAmt1 * p1Usd
@@ -2916,6 +2925,7 @@ function PositionCard({
               ? (vsHodlNetUsd / entryValUsd) * (8760 / elapsedH) * 100
               : null;
           const realizedFeeDailyUsd = elapsedH >= 0.25 ? (totalFeesUsd / elapsedH) * 24 : null;
+          const realizedTotalDailyUsd = elapsedH >= 0.25 ? (totalYieldUsd / elapsedH) * 24 : null;
           const realizedFeeAprPct =
             realizedFeeDailyUsd !== null && curPosUsd > 0
               ? (realizedFeeDailyUsd * 365 / curPosUsd) * 100
@@ -2983,6 +2993,8 @@ function PositionCard({
             setCbEntryUsd(entryValUsd > 0 ? entryValUsd.toFixed(2) : curPosUsd.toFixed(2));
             setCbClaimed0(claimed0 > 0 ? String(Number(claimed0.toFixed(8))) : "0");
             setCbClaimed1(claimed1 > 0 ? String(Number(claimed1.toFixed(8))) : "0");
+            setCbOkxAccountId(feeMetrics.okxAccountId || "");
+            setCbOkxBonusUsd(okxBonusUsd > 0 ? okxBonusUsd.toFixed(2) : "");
             setEditCostOpen((v) => !v);
           };
 
@@ -3086,7 +3098,14 @@ function PositionCard({
                         {fmtSignedUsd(vsHodlNetUsd)}
                       </div>
                       <div className="text-[10px] text-ink-soft">
-                        总费 +{fmtUsd(totalFeesUsd)} · IL{" "}
+                        {okxBonusUsd > 0 ? (
+                          <>
+                            链上费 +{fmtUsd(totalFeesUsd)} · OKX{" "}
+                            <span className="text-amber-300">+{fmtUsd(okxBonusUsd)}</span> · IL{" "}
+                          </>
+                        ) : (
+                          <>总费 +{fmtUsd(totalFeesUsd)} · IL </>
+                        )}
                         <span className={(ilUsd ?? 0) >= 0 ? "text-emerald-300" : "text-rose-300"}>
                           {fmtSignedUsd(ilUsd ?? 0)}
                         </span>
@@ -3095,13 +3114,14 @@ function PositionCard({
                   ) : (
                     <div className="text-[10.5px] text-ink-muted">
                       手续费合计 {fmtUsd(totalFeesUsd)}
+                      {okxBonusUsd > 0 ? ` · OKX +${fmtUsd(okxBonusUsd)}` : ""}
                       {realizedFeeAprPct !== null ? ` · 实测费率 ${realizedFeeAprPct.toFixed(1)}%` : ""}
                     </div>
                   )}
                 </div>
               </div>
 
-              {/* 2. 四行清晰对照账本：开仓投入 / 当前持仓 / 已领手续费 / 待领手续费 */}
+              {/* 2. 清晰对照账本：开仓投入 / 当前持仓 / 已领手续费 / 待领手续费 / OKX 活动奖励 */}
               <div className="rounded border border-white/[0.06] bg-surface-0/55 px-2 py-1.5 space-y-1 font-mono text-[10.5px]">
                 {hasCostBasis && (
                   <div className="flex flex-wrap items-center justify-between gap-1 text-ink-soft">
@@ -3139,8 +3159,48 @@ function PositionCard({
                     <span className="ml-1.5 text-emerald-300 font-semibold">{fmtUsd(uncollectedUsd)}</span>
                   </span>
                 </div>
+                {isXLayerPos && (
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-ink-soft">
+                    <span className="font-sans flex items-center gap-1">
+                      <span>🎁 OKX 活动奖励</span>
+                      {feeMetrics.okxBonusSource === "live_auto" ? (
+                        <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1 text-[9px] text-amber-200">
+                          实时同步
+                        </span>
+                      ) : feeMetrics.okxBonusSource === "manual" ? (
+                        <span className="rounded border border-white/15 bg-white/5 px-1 text-[9px] text-slate-300">
+                          手动
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={openCostEditor}
+                          className="rounded border border-amber-400/30 bg-amber-500/10 px-1 text-[9px] text-amber-200 hover:bg-amber-500/20"
+                        >
+                          {feeMetrics.okxAccountConfigured ? "设当前奖励以锚定" : "绑定 Account ID"}
+                        </button>
+                      )}
+                    </span>
+                    <span className="text-right">
+                      {feeMetrics.okxAccountConfigured && (
+                        <span
+                          className="text-[9.5px] text-ink-muted"
+                          title={`OKX X-Liquidity 账户总计：累计 $${(feeMetrics.okxAccountTotalUsd ?? 0).toFixed(2)}（当前可领 $${(feeMetrics.okxAccountClaimableUsd ?? 0).toFixed(2)}）${feeMetrics.okxActivePhaseName ? ` · 当前活动：${feeMetrics.okxActivePhaseName}` : ""}`}
+                        >
+                          账户可领 {fmtUsd(feeMetrics.okxAccountClaimableUsd ?? 0)} / 累计{" "}
+                          {fmtUsd(feeMetrics.okxAccountTotalUsd ?? 0)}
+                        </span>
+                      )}
+                      <span className={`ml-1.5 font-semibold ${okxBonusUsd > 0 ? "text-amber-300" : "text-ink-muted"}`}>
+                        {okxBonusUsd > 0 ? `+${fmtUsd(okxBonusUsd)}` : fmtUsd(0)}
+                      </span>
+                    </span>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-1 pt-1 border-t border-white/[0.06]">
-                  <span className="font-sans font-semibold text-ink">当前总价值 (持仓+已领+待领)</span>
+                  <span className="font-sans font-semibold text-ink">
+                    当前总价值 (持仓+已领+待领{okxBonusUsd > 0 ? "+OKX" : ""})
+                  </span>
                   <span className="text-emerald-300 font-bold">
                     {fmtUsd(totalCurrentUsd)}
                     {hodlValUsd > 0 && (
@@ -3225,6 +3285,35 @@ function PositionCard({
                         className="w-full rounded border border-white/15 bg-black/30 px-1.5 py-1 font-mono text-[11px] text-ink"
                       />
                     </label>
+                    {isXLayerPos && (
+                      <>
+                        <label className="space-y-0.5 col-span-2">
+                          <span className="text-[10px] text-amber-200/90">
+                            OKX Account ID (UUID · 绑定后自动实时同步奖励)
+                          </span>
+                          <input
+                            type="text"
+                            placeholder="如 6BDF7C9C-69CF-4A44-B629-2A948665B204"
+                            value={cbOkxAccountId}
+                            onChange={(e) => setCbOkxAccountId(e.target.value)}
+                            className="w-full rounded border border-amber-400/30 bg-black/30 px-1.5 py-1 font-mono text-[11px] text-ink"
+                          />
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] text-amber-200/90">
+                            本仓当前 OKX 奖励 (USD)
+                          </span>
+                          <input
+                            type="number"
+                            step="any"
+                            placeholder="如 8.16（保存自动锚定增量）"
+                            value={cbOkxBonusUsd}
+                            onChange={(e) => setCbOkxBonusUsd(e.target.value)}
+                            className="w-full rounded border border-amber-400/30 bg-black/30 px-1.5 py-1 font-mono text-[11px] text-ink"
+                          />
+                        </label>
+                      </>
+                    )}
                     <div className="flex items-end gap-1">
                       <button
                         type="button"
@@ -3239,6 +3328,15 @@ function PositionCard({
                               entryValueUsd: Number(cbEntryUsd) || 0,
                               claimedFees0: Number(cbClaimed0) || 0,
                               claimedFees1: Number(cbClaimed1) || 0,
+                              ...(isXLayerPos
+                                ? {
+                                    okxAccountId: cbOkxAccountId.trim(),
+                                    okxBonusCurrentUsd:
+                                      cbOkxBonusUsd.trim() !== ""
+                                        ? Number(cbOkxBonusUsd) || 0
+                                        : undefined,
+                                  }
+                                : {}),
                             });
                             setEditCostOpen(false);
                           } finally {
@@ -3273,7 +3371,15 @@ function PositionCard({
                       )}
                     </>
                   ) : (
-                    <span>实测费速 {realizedFeeDailyUsd !== null ? `$${realizedFeeDailyUsd.toFixed(2)}/天` : "—"}</span>
+                    <span>
+                      实测费速 {realizedFeeDailyUsd !== null ? `$${realizedFeeDailyUsd.toFixed(2)}/天` : "—"}
+                      {okxBonusUsd > 0 && realizedTotalDailyUsd !== null && (
+                        <span className="text-amber-300">
+                          {" "}
+                          · 含OKX ${realizedTotalDailyUsd.toFixed(2)}/天
+                        </span>
+                      )}
+                    </span>
                   )}
                 </span>
                 <span>
