@@ -30,15 +30,22 @@ const NPM_REMOVE_ABI = parseAbi([
   "function multicall(bytes[] data) payable returns (bytes[] results)",
 ]);
 
-type GroupFilter = "recommended" | "bias95" | "crypto247" | "corr_rwa" | "all";
+type GroupFilter = "live_top" | "recommended" | "bias95" | "crypto247" | "corr_rwa" | "all";
 type PresetMode = "bias95" | "bias88" | "sym50" | "custom";
 
 const GROUP_BADGE: Record<StrategyGroup, { label: string; cls: string }> = {
-  bias95: { label: "95/5 躺吃首选", cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
-  crypto247: { label: "币圈 7×24 主力", cls: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300" },
+  bias95: { label: "95/5 躺吃", cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
+  crypto247: { label: "币圈 7×24", cls: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300" },
   corr_rwa: { label: "股-指蓝海", cls: "border-violet-500/40 bg-violet-500/15 text-violet-300" },
   other: { label: "常规池", cls: "border-slate-600/50 bg-slate-700/30 text-slate-300" },
   avoid: { label: "⚠️ 高卷/陷阱", cls: "border-rose-500/40 bg-rose-500/15 text-rose-300" },
+};
+
+const VERDICT_BADGE: Record<string, string> = {
+  强烈推荐: "border-emerald-400/50 bg-emerald-500/20 text-emerald-200",
+  适合参与: "border-cyan-400/45 bg-cyan-500/15 text-cyan-200",
+  观望择机: "border-amber-400/45 bg-amber-500/15 text-amber-200",
+  建议避开: "border-rose-400/45 bg-rose-500/15 text-rose-300",
 };
 
 const LEDGER_LABELS: Record<OkxLedgerEntryType, { label: string; badge: string; sign: string }> = {
@@ -88,6 +95,8 @@ interface ComputedPlan {
   depthAtWidthUsd: number;
   /** 投入本金后占活跃流动性比例 (%) */
   mySharePct: number;
+  /** 当前测算是否使用了 24h 真实成交量口径 */
+  usedReal24hFee: boolean;
   /** 预期纯 LP 净日手续费 & APR (%) */
   estDailyLpUsd: number;
   estLpAprPct: number;
@@ -96,11 +105,15 @@ interface ComputedPlan {
   estDailyOkxCappedUsd: number;
   estOkxAprUncappedPct: number;
   estOkxAprCappedPct: number;
-  /** 合计日赚 & APR */
+  /** 合计毛日赚 & 毛 APR */
   estDailyTotalCappedUsd: number;
   estDailyTotalUncappedUsd: number;
   estTotalAprCappedPct: number;
   estTotalAprUncappedPct: number;
+  /** 按所选宽度与偏置动态调整后的年化 IL/LVR 磨损估算 (%) 及扣除 IL 后的预估净 APR */
+  estIlDragAprPct: number | null;
+  estNetAprCappedPct: number;
+  estDailyNetCappedUsd: number;
   /** 触及上界（变 100% 主流币）和下界（变 100% RWA）时的相对 HODL 单次 IL ($) */
   ilAtUpperUsd: number;
   ilAtLowerUsd: number;
@@ -108,13 +121,14 @@ interface ComputedPlan {
 
 /**
  * 精确计算指定本金、总宽度（ticks）和主流币偏置占比（%）下的最优 tickLower / tickUpper、
- * 双币精确投入数量、当前区间等价流动性总量、预期收益与边界 IL。
+ * 双币精确投入数量、当前区间等价流动性总量、预期毛/净收益与边界 IL。
  */
 function calcPoolPlan(
   pool: OkxLivePoolMetrics,
   capitalUsd: number,
   widthTicksRaw: number,
-  targetMajorPctRaw: number
+  targetMajorPctRaw: number,
+  useReal24hVol: boolean
 ): ComputedPlan {
   const ts = pool.tickSpacing || 10;
   const widthTicks = Math.max(ts * 2, Math.round(widthTicksRaw / ts) * ts);
@@ -137,14 +151,11 @@ function calcPoolPlan(
   let tickLower: number;
   let tickUpper: number;
   if (!pool.displayInverted) {
-    // 展示方向与原始 tick 同向：上界 = current + upTicks，下界 = current - downTicks
     tickLower = curAligned - downTicks;
     tickUpper = curAligned + upTicks;
     if (tickUpper <= pool.currentTick) tickUpper += ts;
     if (tickLower >= pool.currentTick) tickLower -= ts;
   } else {
-    // 展示方向反转（token0 是主流币，token1 是 RWA）：RWA 价格涨 => 原始 tick 跌！
-    // 因此 RWA 上界对应原始 tickLower = current - upTicks；RWA 下界对应原始 tickUpper = current + downTicks
     tickLower = curAligned - upTicks;
     tickUpper = curAligned + downTicks;
     if (tickLower >= pool.currentTick) tickLower -= ts;
@@ -170,8 +181,8 @@ function calcPoolPlan(
   const sNow = Math.sqrt(pNow);
   const sLow = Math.sqrt(Math.max(1e-18, Math.min(pNow * 0.99999, displayPriceLow)));
   const sHigh = Math.sqrt(Math.max(pNow * 1.00001, displayPriceHigh));
-  const quoteTerm = Math.max(0, sNow - sLow); // 主流币价值比例项（按 L=1）
-  const baseTerm = Math.max(0, (1 / sNow - 1 / sHigh) * pNow); // RWA 价值比例项（按 L=1）
+  const quoteTerm = Math.max(0, sNow - sLow);
+  const baseTerm = Math.max(0, (1 / sNow - 1 / sHigh) * pNow);
   const totTerm = quoteTerm + baseTerm || 1;
   const actualMajorPct = (quoteTerm / totTerm) * 100;
   const actualOtherPct = 100 - actualMajorPct;
@@ -184,7 +195,6 @@ function calcPoolPlan(
   const otherQty = otherPriceUsd > 0 ? otherUsd / otherPriceUsd : 0;
 
   // 当前所选宽度下的集中度倍数（相对全区间）与池子等价活跃流动性总量
-  // L_unit = 1 / ((2 - sLow/sNow - sNow/sHigh)) * 2
   const userConcMult = 2 / Math.max(1e-6, 2 - sLow / sNow - sNow / sHigh);
   const depthAtWidthUsd =
     pool.depth8pctUsd > 0 ? pool.depth8pctUsd * (CONC_8PCT / userConcMult) : 0;
@@ -192,7 +202,9 @@ function calcPoolPlan(
   const myShare = capitalUsd > 0 && depthAtWidthUsd >= 0 ? capitalUsd / (depthAtWidthUsd + capitalUsd) : 0;
   const bonusEligible = actualWidthTicks > pool.tickWidthRule && widthPct >= 7.8;
 
-  const estDailyLpUsd = pool.poolDailyLpFeeUsd * myShare;
+  const usedReal24hFee = useReal24hVol && pool.realDailyLpFeeUsd !== null;
+  const effectivePoolDailyLp = usedReal24hFee ? (pool.realDailyLpFeeUsd as number) : pool.poolDailyLpFeeUsd;
+  const estDailyLpUsd = effectivePoolDailyLp * myShare;
   const estLpAprPct = capitalUsd > 0 ? (estDailyLpUsd * 365 / capitalUsd) * 100 : 0;
 
   const estDailyOkxUncappedUsd = bonusEligible ? pool.okxDailyUsd * myShare : 0;
@@ -202,6 +214,17 @@ function calcPoolPlan(
 
   const estDailyTotalCappedUsd = estDailyLpUsd + estDailyOkxCappedUsd;
   const estDailyTotalUncappedUsd = estDailyLpUsd + estDailyOkxUncappedUsd;
+  const estTotalAprCappedPct = estLpAprPct + estOkxAprCappedPct;
+
+  // 按所选宽度与偏置比例动态调整预估年化 IL 磨损
+  const biasFactor = actualMajorPct >= 88 ? 0.5 : actualMajorPct >= 75 ? 0.72 : 1.0;
+  const widthScale = userConcMult / CONC_8PCT;
+  const estIlDragAprPct =
+    pool.estLvrDragAprPct !== null && pool.estLvrDragAprPct !== undefined
+      ? Number((pool.estLvrDragAprPct * widthScale * biasFactor).toFixed(1))
+      : null;
+  const estNetAprCappedPct = estTotalAprCappedPct - (estIlDragAprPct ?? 0);
+  const estDailyNetCappedUsd = (capitalUsd * (estNetAprCappedPct / 100)) / 365;
 
   // 触及上界（全变主流币）与触及下界（全变 RWA）相对开仓 HODL 的精确单次 IL（$）
   const Lq = capitalUsd / Math.max(1e-12, quoteTerm + baseTerm);
@@ -209,11 +232,11 @@ function calcPoolPlan(
   const quote0 = Lq * (sNow - sLow);
   const lpAtUpper = Lq * (sHigh - sLow);
   const hodlAtUpper = base0 * displayPriceHigh + quote0;
-  const ilAtUpperUsd = lpAtUpper - hodlAtUpper; // 负数
+  const ilAtUpperUsd = lpAtUpper - hodlAtUpper;
 
   const lpAtLower = Lq * (1 / sLow - 1 / sHigh) * displayPriceLow;
   const hodlAtLower = base0 * displayPriceLow + quote0;
-  const ilAtLowerUsd = lpAtLower - hodlAtLower; // 负数
+  const ilAtLowerUsd = lpAtLower - hodlAtLower;
 
   return {
     tickLower,
@@ -235,6 +258,7 @@ function calcPoolPlan(
     otherSymbol: pool.displayBaseSymbol,
     depthAtWidthUsd: Math.round(depthAtWidthUsd),
     mySharePct: myShare * 100,
+    usedReal24hFee,
     estDailyLpUsd,
     estLpAprPct,
     estDailyOkxUncappedUsd,
@@ -243,8 +267,11 @@ function calcPoolPlan(
     estOkxAprCappedPct,
     estDailyTotalCappedUsd,
     estDailyTotalUncappedUsd,
-    estTotalAprCappedPct: estLpAprPct + estOkxAprCappedPct,
+    estTotalAprCappedPct,
     estTotalAprUncappedPct: estLpAprPct + estOkxAprUncappedPct,
+    estIlDragAprPct,
+    estNetAprCappedPct,
+    estDailyNetCappedUsd,
     ilAtUpperUsd,
     ilAtLowerUsd,
   };
@@ -253,7 +280,8 @@ function calcPoolPlan(
 export default function OkxXLayerPage() {
   const { address: connectedWallet, chainId: walletChainId, switchChain, connect } = useWallet();
   const [activeTab, setActiveTab] = useState<"radar" | "pnl">("radar");
-  const [groupFilter, setGroupFilter] = useState<GroupFilter>("recommended");
+  const [groupFilter, setGroupFilter] = useState<GroupFilter>("live_top");
+  const [useReal24hVol, setUseReal24hVol] = useState<boolean>(true);
   const [hideAvoid, setHideAvoid] = useState(true);
   const [searchText, setSearchText] = useState("");
   const [selectedPoolAddr, setSelectedPoolAddr] = useState<string>("");
@@ -279,7 +307,7 @@ export default function OkxXLayerPage() {
     isLoading: poolsLoading,
     mutate: mutatePools,
   } = useSWR<OkxPoolsSnapshotResponse>("/api/okx-xlayer/pools", fetcher, {
-    refreshInterval: 60_000,
+    refreshInterval: 90_000,
     revalidateOnFocus: false,
   });
 
@@ -293,7 +321,7 @@ export default function OkxXLayerPage() {
     isLoading: pnlLoading,
     mutate: mutatePnl,
   } = useSWR<OkxXLayerPortfolioPnl>(pnlKey, fetcher, {
-    refreshInterval: 45_000,
+    refreshInterval: 60_000,
     revalidateOnFocus: false,
   });
 
@@ -302,7 +330,7 @@ export default function OkxXLayerPage() {
     try {
       const fresh = await fetcher("/api/okx-xlayer/pools?force=1");
       await mutatePools(fresh, false);
-      toast.success("已刷新 X Layer 链上全部 51 池实时数据");
+      toast.success("已刷新 X Layer 51 池链上深度、24h 真实成交量与跨市场行情");
     } catch (e: any) {
       toast.error(e?.message || "刷新失败");
     } finally {
@@ -332,18 +360,27 @@ export default function OkxXLayerPage() {
             : presetMode === "sym50"
               ? 50
               : customBiasPct;
-      const plan = calcPoolPlan(pool, Math.max(100, capitalUsd || 0), effectiveWidthTicks, bias);
+      const plan = calcPoolPlan(
+        pool,
+        Math.max(100, capitalUsd || 0),
+        effectiveWidthTicks,
+        bias,
+        useReal24hVol
+      );
       return { pool, plan };
     });
-  }, [poolsResp, capitalUsd, presetMode, effectiveWidthTicks, customBiasPct]);
+  }, [poolsResp, capitalUsd, presetMode, effectiveWidthTicks, customBiasPct, useReal24hVol]);
 
   const filteredRows = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    return computedRows.filter(({ pool }) => {
-      if (hideAvoid && pool.strategyGroup === "avoid" && groupFilter !== "all") return false;
+    const list = computedRows.filter(({ pool }) => {
+      if (hideAvoid && groupFilter !== "all") {
+        if (groupFilter === "live_top" && (pool.liveScore ?? 0) < 45) return false;
+        if (groupFilter !== "live_top" && pool.strategyGroup === "avoid") return false;
+      }
       if (groupFilter === "recommended") {
         if (!["bias95", "crypto247", "corr_rwa"].includes(pool.strategyGroup)) return false;
-      } else if (groupFilter !== "all") {
+      } else if (groupFilter !== "all" && groupFilter !== "live_top") {
         if (pool.strategyGroup !== groupFilter) return false;
       }
       if (q && !pool.name.toLowerCase().includes(q) && !pool.auditNote.toLowerCase().includes(q)) {
@@ -351,6 +388,14 @@ export default function OkxXLayerPage() {
       }
       return true;
     });
+    if (groupFilter === "live_top") {
+      return [...list].sort(
+        (a, b) =>
+          (b.pool.liveScore ?? 0) - (a.pool.liveScore ?? 0) ||
+          b.plan.estNetAprCappedPct - a.plan.estNetAprCappedPct
+      );
+    }
+    return list;
   }, [computedRows, groupFilter, hideAvoid, searchText]);
 
   const activeSelected = useMemo(() => {
@@ -584,6 +629,62 @@ export default function OkxXLayerPage() {
             <span className="font-semibold">防快照清零：</span>换仓请先在 OKX 开新仓再点本页一键撤旧，切忌空仓撞快照
           </div>
         </div>
+
+        {/* 跨市场走势脉搏（昨晚至今币圈/期货/恒指）+ 交易时段风向标 */}
+        {poolsResp?.macroPulse && poolsResp.macroPulse.length > 0 && (
+          <div className="mt-3 rounded-xl border border-white/[0.08] bg-slate-950/60 p-2.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-slate-300">🌐 跨市场实时风向标</span>
+                {poolsResp.marketSessions &&
+                  (["HK", "US", "EU"] as const).map((mk) => {
+                    const s = poolsResp.marketSessions[mk];
+                    if (!s) return null;
+                    const cls =
+                      s.state === "CLOSED_SAFE"
+                        ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-200"
+                        : s.state === "PRE_OPEN_RISK"
+                          ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                          : "border-cyan-500/35 bg-cyan-500/15 text-cyan-200";
+                    return (
+                      <span key={mk} className={`rounded border px-1.5 py-0.5 text-[10px] ${cls}`}>
+                        {s.label}
+                      </span>
+                    );
+                  })}
+              </div>
+              <span className="text-[10px] text-slate-500">
+                {poolsResp.geckoSynced ? "✅ GeckoTerminal 24h实测成交量已同步" : "⚠️ 24h成交量降级为7d均值"}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5 font-mono text-[10.5px]">
+              {poolsResp.macroPulse.map((m) => {
+                const chg = m.sinceLastNightChgPct ?? m.chgPct;
+                const amp = m.sinceLastNightAmpPct ?? m.amp24hPct;
+                const pos = (chg ?? 0) >= 0;
+                return (
+                  <div
+                    key={m.symbol}
+                    className="flex items-center gap-1.5 rounded-lg border border-white/[0.07] bg-white/[0.03] px-2 py-1"
+                    title={`${m.label} (${m.symbol}) · 现价 ${fmtPrice(m.price)}${m.adrPct ? ` · 近期日均振幅 ${m.adrPct.toFixed(2)}%` : ""}${m.extTime ? ` · 更新 ${m.extTime}` : ""}`}
+                  >
+                    <span className="font-sans text-slate-300">{m.label}</span>
+                    <span className="text-white font-semibold">{fmtPrice(m.price)}</span>
+                    {chg !== null && (
+                      <span className={pos ? "text-emerald-300" : "text-rose-300"}>
+                        {pos ? "+" : ""}
+                        {chg.toFixed(2)}%
+                      </span>
+                    )}
+                    {amp !== null && amp > 0 && (
+                      <span className="text-[9.5px] text-slate-400">幅{amp.toFixed(1)}%</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </section>
 
       {activeTab === "radar" ? (
@@ -689,13 +790,14 @@ export default function OkxXLayerPage() {
                 )}
               </div>
 
-              {/* 池子分类筛选条 */}
+              {/* 池子分类筛选条 + 费率口径切换 */}
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-3">
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {(
                     [
-                      ["recommended", "⭐ 全部精选"],
-                      ["bias95", "🔥 95/5 躺吃池"],
+                      ["live_top", "🏆 今日综合推荐"],
+                      ["recommended", "⭐ 静态精选"],
+                      ["bias95", "🔥 95/5 躺吃"],
                       ["crypto247", "💎 币圈 7×24"],
                       ["corr_rwa", "📈 股-指蓝海"],
                       ["all", "全量 51 池"],
@@ -706,7 +808,7 @@ export default function OkxXLayerPage() {
                       onClick={() => setGroupFilter(k)}
                       className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                         groupFilter === k
-                          ? "bg-white/15 text-white"
+                          ? "bg-white/15 text-white ring-1 ring-white/20"
                           : "bg-white/[0.03] text-slate-400 hover:bg-white/[0.07] hover:text-slate-200"
                       }`}
                     >
@@ -714,24 +816,52 @@ export default function OkxXLayerPage() {
                     </button>
                   ))}
                   {groupFilter !== "all" && (
-                    <label className="ml-2 flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400">
+                    <label className="ml-1 flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
                       <input
                         type="checkbox"
                         checked={hideAvoid}
                         onChange={(e) => setHideAvoid(e.target.checked)}
                         className="accent-rose-400"
                       />
-                      隐藏高卷/陷阱池
+                      隐藏低分/陷阱
                     </label>
                   )}
                 </div>
-                <input
-                  type="text"
-                  placeholder="搜索池子如 GME / MCD / MSTR / OKB..."
-                  value={searchText}
-                  onChange={(e) => setSearchText(e.target.value)}
-                  className="w-56 rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex rounded-lg border border-white/10 bg-slate-950/70 p-0.5 text-[10.5px]">
+                    <button
+                      type="button"
+                      onClick={() => setUseReal24hVol(true)}
+                      className={`rounded px-2 py-0.5 transition ${
+                        useReal24hVol
+                          ? "bg-emerald-500/25 text-emerald-200 font-semibold"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                      title="按 GeckoTerminal 真实 24h 链上成交量核算纯 LP 费，防止 7d 历史均值虚高误导"
+                    >
+                      24h实测费
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUseReal24hVol(false)}
+                      className={`rounded px-2 py-0.5 transition ${
+                        !useReal24hVol
+                          ? "bg-cyan-500/25 text-cyan-200 font-semibold"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                      title="按 OKX 页面标称 7 日均值 Base APY 核算"
+                    >
+                      OKX 7d均值
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="搜索池子如 OKB / POPMT / NVDA..."
+                    value={searchText}
+                    onChange={(e) => setSearchText(e.target.value)}
+                    className="w-48 rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+                  />
+                </div>
               </div>
             </div>
 
@@ -741,35 +871,34 @@ export default function OkxXLayerPage() {
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-white/10 bg-slate-950/60 text-[11px] text-slate-400">
                     <tr>
-                      <th className="px-3 py-2.5">池子 / 定位</th>
-                      <th className="px-2 py-2.5 text-right">真股价 / 折溢价</th>
-                      <th className="px-2 py-2.5 text-right">集中度</th>
-                      <th className="px-2 py-2.5 text-right">当前区间总量</th>
-                      <th className="px-2 py-2.5 text-right">推荐资金</th>
-                      <th className="px-2 py-2.5 text-right">你的占比</th>
-                      <th className="px-2 py-2.5 text-right">预期 APR (纯LP+补贴)</th>
-                      <th className="px-3 py-2.5 text-right">预期日赚 (封顶/理论)</th>
+                      <th className="px-3 py-2.5">池子 / 实时评分与风控</th>
+                      <th className="px-2 py-2.5 text-right">折溢价 / 振幅ADR</th>
+                      <th className="px-2 py-2.5 text-right">集中 / 区间深度</th>
+                      <th className="px-2 py-2.5 text-right">24h实测 / 推荐仓</th>
+                      <th className="px-2 py-2.5 text-right">毛APR (LP+补)</th>
+                      <th className="px-3 py-2.5 text-right">预估净APR (扣IL)</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/[0.05]">
                     {poolsLoading ? (
                       <tr>
-                        <td colSpan={8} className="px-4 py-10 text-center text-slate-400">
-                          正在连接 X Layer 主网 RPC 与 Yahoo Finance 拉取实时深度及盘前/盘后美股报价...
+                        <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
+                          正在通过 Multicall3 批量读取 X Layer 51 池深度、GeckoTerminal 24h 成交量与跨市场行情...
                         </td>
                       </tr>
                     ) : filteredRows.length === 0 ? (
                       <tr>
-                        <td colSpan={8} className="px-4 py-8 text-center text-slate-400">
+                        <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
                           没有匹配的池子
                         </td>
                       </tr>
                     ) : (
                       filteredRows.map(({ pool, plan }) => {
                         const selected = activeSelected?.pool.poolAddress === pool.poolAddress;
-                        const badge = GROUP_BADGE[pool.strategyGroup];
                         const isOverCap = capitalUsd > pool.recMaxUsd;
                         const sp = pool.spreadVsExtPct;
+                        const scoreCls =
+                          VERDICT_BADGE[pool.liveVerdict] || VERDICT_BADGE["观望择机"];
                         return (
                           <tr
                             key={pool.poolAddress}
@@ -781,96 +910,115 @@ export default function OkxXLayerPage() {
                             }`}
                           >
                             <td className="px-3 py-2.5">
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-semibold text-white">{pool.name}</span>
-                                <span className={`rounded border px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
-                                  {badge.label}
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${scoreCls}`}
+                                  title={`综合实战评分 ${pool.liveScore}/100 (${pool.liveVerdict})`}
+                                >
+                                  {pool.liveScore} {pool.liveVerdict}
                                 </span>
-                              </div>
-                              <div className="mt-0.5 text-[10px] text-slate-400">
-                                DEX {fmtPrice(pool.unwrappedDexPrice || pool.displayPrice)} {pool.displayQuoteSymbol} · TVL {fmtUsd(pool.okxTvlUsd, 0)} · OKX {fmtUsd(pool.okxDailyUsd, 0)}/d
-                              </div>
-                            </td>
-                            <td className="px-2 py-2.5 text-right font-mono">
-                              {pool.realExtPrice !== null && sp !== null ? (
-                                <div>
+                                {(pool.riskFlags || []).slice(0, 2).map((rf, idx) => (
                                   <span
-                                    className={`font-semibold ${
-                                      sp <= -0.5
-                                        ? "text-emerald-300"
-                                        : sp >= 0.5
-                                          ? "text-rose-300"
-                                          : "text-slate-200"
+                                    key={idx}
+                                    className={`rounded border px-1 py-0 text-[9.5px] ${
+                                      rf.level === "ok"
+                                        ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                                        : rf.level === "danger"
+                                          ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                                          : "border-amber-500/35 bg-amber-500/10 text-amber-200"
                                     }`}
                                   >
-                                    {sp >= 0 ? "+" : ""}
-                                    {sp.toFixed(2)}%
+                                    {rf.text}
                                   </span>
-                                  <div className="text-[10px] text-slate-400">
-                                    {pool.realExtSession === "POST"
-                                      ? "盘后"
-                                      : pool.realExtSession === "PRE"
-                                        ? "盘前"
-                                        : pool.realExtSession === "24/7"
-                                          ? "现货"
-                                          : "收盘"}{" "}
-                                    {fmtPrice(pool.realExtPrice)}
-                                  </div>
-                                </div>
-                              ) : (
-                                <span className="text-[10px] text-slate-500">
-                                  {pool.tag === "RWA" ? "暂无报价" : "—"}
-                                </span>
-                              )}
+                                ))}
+                              </div>
+                              <div className="mt-0.5 text-[10px] text-slate-400">
+                                DEX {fmtPrice(pool.unwrappedDexPrice || pool.displayPrice)} {pool.displayQuoteSymbol} · OKX {fmtUsd(pool.okxDailyUsd, 0)}/d · 占 {plan.mySharePct.toFixed(1)}%
+                              </div>
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono">
-                              <span
-                                className={
+                              {sp !== null ? (
+                                <div
+                                  className={`font-semibold ${
+                                    sp <= -0.5
+                                      ? "text-emerald-300"
+                                      : sp >= 0.8
+                                        ? "text-rose-300"
+                                        : "text-slate-200"
+                                  }`}
+                                >
+                                  {sp >= 0 ? "+" : ""}
+                                  {sp.toFixed(2)}%
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-slate-500">—</div>
+                              )}
+                              <div className="text-[10px] text-slate-400">
+                                {pool.pairAdrPct !== null
+                                  ? `ADR ${pool.pairAdrPct.toFixed(1)}%${pool.rangeSafetyRatio ? ` (${pool.rangeSafetyRatio.toFixed(1)}x)` : ""}`
+                                  : pool.realExtPrice !== null
+                                    ? fmtPrice(pool.realExtPrice)
+                                    : "—"}
+                              </div>
+                            </td>
+                            <td className="px-2 py-2.5 text-right font-mono">
+                              <div className="text-slate-200">{fmtUsd(plan.depthAtWidthUsd, 0)}</div>
+                              <div
+                                className={`text-[10px] ${
                                   pool.effConc <= 8
-                                    ? "font-semibold text-emerald-300"
+                                    ? "text-emerald-300"
                                     : pool.effConc >= 16
                                       ? "text-rose-300"
                                       : "text-amber-300"
-                                }
+                                }`}
                               >
-                                {pool.effConc.toFixed(1)}x
-                              </span>
-                            </td>
-                            <td className="px-2 py-2.5 text-right font-mono text-slate-200">
-                              {fmtUsd(plan.depthAtWidthUsd, 0)}
+                                集中 {pool.effConc.toFixed(1)}x
+                              </div>
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono text-[11px]">
-                              <span className={isOverCap ? "text-amber-300" : "text-slate-300"}>
-                                {fmtUsd(pool.recMinUsd, 0)}~{fmtUsd(pool.recMaxUsd, 0)}
-                              </span>
-                            </td>
-                            <td className="px-2 py-2.5 text-right font-mono">
-                              <span className={plan.mySharePct > 25 ? "text-amber-300" : "text-cyan-300"}>
-                                {plan.mySharePct.toFixed(2)}%
-                              </span>
+                              <div className={pool.isVolumeInflated7d ? "text-rose-300" : "text-slate-200"}>
+                                {pool.vol24hUsd !== null ? `量 ${fmtUsd(pool.vol24hUsd, 0)}` : "7d均值"}
+                              </div>
+                              <div className={`text-[10px] ${isOverCap ? "text-amber-300" : "text-slate-400"}`}>
+                                荐 {fmtUsd(pool.recMinUsd, 0)}~{fmtUsd(pool.recMaxUsd, 0)}
+                              </div>
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono">
                               <div className="font-semibold text-emerald-300">
                                 {plan.estTotalAprCappedPct.toFixed(0)}%
-                                {plan.estOkxAprUncappedPct > OKX_BONUS_APY_CAP_PCT + 5 && (
-                                  <span className="ml-1 text-[10px] font-normal text-slate-400">
-                                    (理论 {plan.estTotalAprUncappedPct.toFixed(0)}%)
-                                  </span>
-                                )}
+                                <span className="ml-1 text-[10px] font-normal text-slate-400">
+                                  ({fmtUsd(plan.estDailyTotalCappedUsd)}/d)
+                                </span>
                               </div>
                               <div className="text-[10px] text-slate-400">
                                 LP {plan.estLpAprPct.toFixed(0)}% + 补 {plan.estOkxAprCappedPct.toFixed(0)}%
+                                {plan.estOkxAprUncappedPct > 110 && (
+                                  <span className="text-emerald-400/80">
+                                    {" "}
+                                    (垫{plan.estOkxAprUncappedPct.toFixed(0)}%)
+                                  </span>
+                                )}
                               </div>
                             </td>
                             <td className="px-3 py-2.5 text-right font-mono">
-                              <div className="font-semibold text-white">
-                                {fmtUsd(plan.estDailyTotalCappedUsd)}/d
+                              <div
+                                className={`font-semibold ${
+                                  plan.estNetAprCappedPct >= 60
+                                    ? "text-emerald-300"
+                                    : plan.estNetAprCappedPct >= 15
+                                      ? "text-cyan-200"
+                                      : "text-rose-300"
+                                }`}
+                              >
+                                {plan.estNetAprCappedPct >= 0 ? "+" : ""}
+                                {plan.estNetAprCappedPct.toFixed(0)}%
                               </div>
-                              {plan.estDailyTotalUncappedUsd > plan.estDailyTotalCappedUsd + 0.5 && (
-                                <div className="text-[10px] text-emerald-400/80">
-                                  未封顶 {fmtUsd(plan.estDailyTotalUncappedUsd)}/d
-                                </div>
-                              )}
+                              <div className="text-[10px] text-slate-400">
+                                {plan.estIlDragAprPct !== null
+                                  ? `IL≈-${plan.estIlDragAprPct.toFixed(0)}% · ${fmtUsd(plan.estDailyNetCappedUsd)}/d`
+                                  : `${fmtUsd(plan.estDailyTotalCappedUsd)}/d`}
+                              </div>
                             </td>
                           </tr>
                         );
@@ -887,9 +1035,16 @@ export default function OkxXLayerPage() {
             {activeSelected ? (
               <div className="sticky top-16 space-y-3 rounded-2xl border border-cyan-500/25 bg-slate-900/80 p-4 backdrop-blur">
                 <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2">
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <h2 className="text-base font-bold text-white">{activeSelected.pool.name}</h2>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          VERDICT_BADGE[activeSelected.pool.liveVerdict] || VERDICT_BADGE["观望择机"]
+                        }`}
+                      >
+                        {activeSelected.pool.liveScore}分 · {activeSelected.pool.liveVerdict}
+                      </span>
                       <span
                         className={`rounded border px-1.5 py-0.5 text-[10px] ${
                           GROUP_BADGE[activeSelected.pool.strategyGroup].cls
@@ -898,7 +1053,25 @@ export default function OkxXLayerPage() {
                         {GROUP_BADGE[activeSelected.pool.strategyGroup].label}
                       </span>
                     </div>
-                    <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
+                    {activeSelected.pool.riskFlags && activeSelected.pool.riskFlags.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {activeSelected.pool.riskFlags.map((rf, i) => (
+                          <span
+                            key={i}
+                            className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                              rf.level === "ok"
+                                ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+                                : rf.level === "danger"
+                                  ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                                  : "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                            }`}
+                          >
+                            {rf.text}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <p className="text-[11px] leading-relaxed text-slate-300">
                       {activeSelected.pool.auditNote}
                     </p>
                   </div>
@@ -1063,12 +1236,24 @@ export default function OkxXLayerPage() {
                   </div>
                 </div>
 
-                {/* 流动性总量、收益与边界 IL 测算 */}
+                {/* 流动性总量、真实 24h 成交量、净收益与边界 IL 测算 */}
                 <div className="rounded-xl border border-white/10 bg-slate-950/70 p-3 space-y-1.5 text-xs">
                   <div className="flex justify-between">
                     <span className="text-slate-400">当前区间等价活跃流动性总量</span>
                     <span className="font-mono font-semibold text-white">
                       {fmtUsd(activeSelected.plan.depthAtWidthUsd, 0)} (集中 {activeSelected.pool.effConc}x)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">24h / 6h 实测成交量（全池净费）</span>
+                    <span
+                      className={`font-mono ${
+                        activeSelected.pool.isVolumeInflated7d ? "text-rose-300" : "text-slate-200"
+                      }`}
+                    >
+                      {activeSelected.pool.vol24hUsd !== null
+                        ? `${fmtUsd(activeSelected.pool.vol24hUsd, 0)} / ${fmtUsd(activeSelected.pool.vol6hUsd ?? 0, 0)} (${fmtUsd(activeSelected.pool.realDailyLpFeeUsd ?? 0, 1)}/d)`
+                        : `7d均值 ${fmtUsd(activeSelected.pool.poolDailyLpFeeUsd, 1)}/d`}
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -1078,7 +1263,9 @@ export default function OkxXLayerPage() {
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-400">预期纯 LP 净日费 (已扣25%协议费)</span>
+                    <span className="text-slate-400">
+                      预期纯 LP 净日费 ({activeSelected.plan.usedReal24hFee ? "24h实测" : "7d均值"})
+                    </span>
                     <span className="font-mono text-emerald-300">
                       {fmtUsd(activeSelected.plan.estDailyLpUsd)}/d ({activeSelected.plan.estLpAprPct.toFixed(0)}%)
                     </span>
@@ -1089,10 +1276,31 @@ export default function OkxXLayerPage() {
                       {fmtUsd(activeSelected.plan.estDailyOkxCappedUsd)}/d / {fmtUsd(activeSelected.plan.estDailyOkxUncappedUsd)}/d
                     </span>
                   </div>
+                  {activeSelected.pool.pairAdrPct !== null && activeSelected.plan.estIlDragAprPct !== null && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">
+                        配对日均振幅 ADR / 预估 IL 磨损
+                      </span>
+                      <span className="font-mono text-amber-300">
+                        {activeSelected.pool.pairAdrPct.toFixed(2)}% · -{activeSelected.plan.estIlDragAprPct.toFixed(0)}% APR
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between border-t border-white/10 pt-1.5">
+                    <span className="font-semibold text-slate-200">预估净收益（扣 IL 磨损）</span>
+                    <span
+                      className={`font-mono font-bold ${
+                        activeSelected.plan.estNetAprCappedPct >= 0 ? "text-emerald-300" : "text-rose-300"
+                      }`}
+                    >
+                      {activeSelected.plan.estNetAprCappedPct >= 0 ? "+" : ""}
+                      {activeSelected.plan.estNetAprCappedPct.toFixed(0)}% ({fmtUsd(activeSelected.plan.estDailyNetCappedUsd)}/d)
+                    </span>
+                  </div>
                   <div className="flex justify-between border-t border-white/10 pt-1.5">
                     <span className="text-slate-400">触及上界 IL（全变 100% {activeSelected.plan.majorSymbol}）</span>
                     <span className="font-mono text-emerald-300">
-                      {fmtUsd(activeSelected.plan.ilAtUpperUsd)} (几乎无损)
+                      {fmtUsd(activeSelected.plan.ilAtUpperUsd)}
                     </span>
                   </div>
                   <div className="flex justify-between">

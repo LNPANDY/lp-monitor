@@ -62,18 +62,56 @@ const ERC4626_ABI = parseAbi([
   "function convertToAssets(uint256 shares) view returns (uint256)",
 ]);
 
+const MULTICALL3_ADDR = "0xcA11bde05977b3631167028862bE2a173976CA11" as const;
+
 const xlayerClient = createPublicClient({
   chain: {
     id: XLAYER_CHAIN_ID,
     name: "X Layer",
     nativeCurrency: { name: "OKB", symbol: "OKB", decimals: 18 },
     rpcUrls: { default: { http: [...XLAYER_RPCS] } },
+    contracts: {
+      multicall3: { address: MULTICALL3_ADDR },
+    },
   },
   transport: fallback(
     XLAYER_RPCS.map((u) => http(u, { timeout: 10_000, retryCount: 1 })),
     { rank: false }
   ),
 });
+
+export type MarketSessionState =
+  | "TRADING"
+  | "PRE_OPEN_RISK"
+  | "POST_MARKET"
+  | "CLOSED_SAFE"
+  | "24_7";
+
+export interface MarketSessionInfo {
+  market: "US" | "HK" | "EU" | "CRYPTO";
+  state: MarketSessionState;
+  label: string;
+}
+
+export interface MacroAssetPulse {
+  symbol: string;
+  label: string;
+  category: "CRYPTO" | "FUTURES" | "INDEX";
+  price: number;
+  chgPct: number | null;
+  amp24hPct: number | null;
+  sinceLastNightChgPct: number | null;
+  sinceLastNightAmpPct: number | null;
+  adrPct: number | null;
+  extTime: string | null;
+}
+
+export interface PoolRiskFlag {
+  level: "ok" | "warn" | "danger";
+  text: string;
+}
+
+export type PoolVerdict = "强烈推荐" | "适合参与" | "观望择机" | "建议避开";
 
 export interface OkxLivePoolMetrics extends OkxXLayerPoolMeta {
   okxUrl: string;
@@ -120,8 +158,34 @@ export interface OkxLivePoolMetrics extends OkxXLayerPoolMeta {
   effConc: number;
   /** 8% 总宽度（~800 ticks）等价活跃流动性总量（USD） */
   depth8pctUsd: number;
-  /** 推算全池真实 24h 净 LP 手续费（USD，已含 25% 协议费扣除） */
+  /** 按 OKX 7d 标称 Base APY 推算的全池日净 LP 手续费（USD） */
   poolDailyLpFeeUsd: number;
+  /** GeckoTerminal 实时链上 24h / 6h 成交量与价格变化 */
+  vol24hUsd: number | null;
+  vol6hUsd: number | null;
+  poolChg24hPct: number | null;
+  poolChg6hPct: number | null;
+  /** 按近 24h 真实链上成交量 × 费率 × (1-协议抽成) 计算的全池实收净 LP 日费（USD） */
+  realDailyLpFeeUsd: number | null;
+  /** 7d 标称手续费远高于近 24h 真实成交量（如历史事件残留 / 已缩量） */
+  isVolumeInflated7d: boolean;
+  /** 底层资产近期走势与波动率（含配对级比价 ADR，如 AMZN/QQQ、PAXG/SLV） */
+  underlyingChgPct: number | null;
+  pair24hAmpPct: number | null;
+  pairAdrPct: number | null;
+  underlyingMaxAmp5dPct: number | null;
+  /** 8.33% 最小宽度能容纳多少个日均振幅（越大越稳） */
+  rangeSafetyRatio: number | null;
+  /** 基于 Parkinson 波动率与 Milionis LVR 模型测算的 8.33% 对称区间年化 IL 磨损基准 (%) */
+  estLvrDragAprPct: number | null;
+  /** 当前所属市场交易时段状态 */
+  marketSessionState: MarketSessionState;
+  marketSessionLabel: string;
+  /** 动态风控与机会标签 */
+  riskFlags: PoolRiskFlag[];
+  /** 综合实战推荐评分（0~100，基于 24h 实收净费 + OKX 封顶 + IL 风险 + 折溢价 + 交易时段） */
+  liveScore: number;
+  liveVerdict: PoolVerdict;
   /** 推荐起手 & 舒适资金上限（USD，按 20% 自我稀释上限测算） */
   recMinUsd: number;
   recMaxUsd: number;
@@ -133,27 +197,107 @@ export interface OkxPoolsSnapshotResponse {
   phase6EndMs: number;
   totalPools: number;
   okxSynced: boolean;
+  geckoSynced: boolean;
   realQuotesCount: number;
   majorPricesUsd: Record<string, number>;
   tokenPricesUsd: Record<string, number>;
+  macroPulse: MacroAssetPulse[];
+  marketSessions: Record<"US" | "HK" | "EU" | "CRYPTO", MarketSessionInfo>;
   pools: OkxLivePoolMetrics[];
+}
+
+interface CryptoPulseData {
+  price: number;
+  chg24hPct: number | null;
+  amp24hPct: number | null;
+  sinceLastNightChgPct: number | null;
+  sinceLastNightAmpPct: number | null;
+}
+
+interface GeckoPoolStat {
+  vol24hUsd: number;
+  vol6hUsd: number;
+  chg24hPct: number | null;
+  chg6hPct: number | null;
+}
+
+interface RealStockQuoteUsd {
+  ticker: string;
+  market: "US" | "HK" | "EU" | "ETF";
+  regUsd: number;
+  extUsd: number;
+  session: "PRE" | "POST" | "REGULAR";
+  extTime: string | null;
+  chgPct: number | null;
+}
+
+interface HistVolEntry {
+  adr5dPct: number | null;
+  maxAmp5dPct: number | null;
+  closesByDate: Record<string, number>;
+}
+
+interface OkxRemotePoolInfo {
+  tvl: number;
+  baseApyPct: number;
+  bonusApyPct: number;
+  totalApyPct: number;
 }
 
 interface CacheBox {
   snapshot: OkxPoolsSnapshotResponse | null;
   fetchedAt: number;
+  inflight: Promise<OkxPoolsSnapshotResponse> | null;
   multMap: Record<string, number>;
   multFetchedAt: number;
+  geckoMap: Record<string, GeckoPoolStat>;
+  geckoFetchedAt: number;
+  crypto1hMap: Record<string, CryptoPulseData>;
+  crypto1hFetchedAt: number;
+  cryptoAdrMap: Record<string, number>;
+  cryptoAdrFetchedAt: number;
+  okxEvent: { ok: boolean; byName: Record<string, OkxRemotePoolInfo> };
+  okxEventFetchedAt: number;
+  yfLive: {
+    quotes: Record<string, RealStockQuoteUsd>;
+    macroFutures: MacroAssetPulse[];
+  };
+  yfLiveFetchedAt: number;
+  yfHistMap: Record<string, HistVolEntry>;
+  yfHistFetchedAt: number;
 }
 
-const GLOBAL_KEY = "__lpMonitorOkxXLayerCache__";
+const GLOBAL_KEY = "__lpMonitorOkxXLayerCacheV2__";
 const CACHE_TTL_MS = 60_000;
-const MULT_TTL_MS = 10 * 60_000;
+const GT_TTL_MS = 90_000;
+const CRYPTO_1H_TTL_MS = 90_000;
+const OKX_EVENT_TTL_MS = 3 * 60_000;
+const YF_LIVE_TTL_MS = 3 * 60_000;
+const HIST_VOL_TTL_MS = 30 * 60_000;
+const MULT_TTL_MS = 30 * 60_000;
 
 function getCache(): CacheBox {
   const g = globalThis as any;
   if (!g[GLOBAL_KEY]) {
-    g[GLOBAL_KEY] = { snapshot: null, fetchedAt: 0, multMap: {}, multFetchedAt: 0 } as CacheBox;
+    g[GLOBAL_KEY] = {
+      snapshot: null,
+      fetchedAt: 0,
+      inflight: null,
+      multMap: {},
+      multFetchedAt: 0,
+      geckoMap: {},
+      geckoFetchedAt: 0,
+      crypto1hMap: {},
+      crypto1hFetchedAt: 0,
+      cryptoAdrMap: {},
+      cryptoAdrFetchedAt: 0,
+      okxEvent: { ok: false, byName: {} },
+      okxEventFetchedAt: 0,
+      yfLive: { quotes: {}, macroFutures: [] },
+      yfLiveFetchedAt: 0,
+      yfHistMap: {},
+      yfHistFetchedAt: 0,
+    } as CacheBox;
   }
   return g[GLOBAL_KEY] as CacheBox;
 }
@@ -168,50 +312,328 @@ async function mapConcurrent<T, R>(items: T[], conc: number, fn: (item: T) => Pr
   return results;
 }
 
-/** 从 Binance 拉取主流币与黄金现货 USD 价格（BTC/ETH/SOL/PAXG）。 */
-async function fetchBinanceMajorPrices(): Promise<Record<string, number>> {
-  const out: Record<string, number> = {
-    USDG: 1,
-    USDC: 1,
-    USDT0: 1,
-    BTC: 60000,
-    ETH: 1650,
-    SOL: 120,
-    OKB: 45,
-    PAXG: 3650,
+function getTzParts(nowMs: number, timeZone: string): { weekday: number; minutes: number } {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(new Date(nowMs));
+  const wdStr = parts.find((p) => p.type === "weekday")?.value || "Mon";
+  const hr = Number(parts.find((p) => p.type === "hour")?.value || 0) % 24;
+  const mn = Number(parts.find((p) => p.type === "minute")?.value || 0);
+  const wdMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return { weekday: wdMap[wdStr] ?? 1, minutes: hr * 60 + mn };
+}
+
+function computeMarketSessions(nowMs: number): Record<"US" | "HK" | "EU" | "CRYPTO", MarketSessionInfo> {
+  const hk = getTzParts(nowMs, "Asia/Hong_Kong");
+  let hkInfo: MarketSessionInfo;
+  if (hk.weekday === 0 || hk.weekday === 6) {
+    hkInfo = { market: "HK", state: "CLOSED_SAFE", label: "港股周末休市" };
+  } else if (hk.minutes >= 9 * 60 + 30 && hk.minutes < 16 * 60) {
+    hkInfo = { market: "HK", state: "TRADING", label: "港股盘中交易" };
+  } else if (hk.minutes >= 9 * 60 && hk.minutes < 9 * 60 + 30) {
+    hkInfo = { market: "HK", state: "PRE_OPEN_RISK", label: "港股即将开盘" };
+  } else {
+    hkInfo = { market: "HK", state: "CLOSED_SAFE", label: "港股休市安全窗" };
+  }
+
+  const us = getTzParts(nowMs, "America/New_York");
+  let usInfo: MarketSessionInfo;
+  if (us.weekday === 0 || us.weekday === 6) {
+    usInfo = { market: "US", state: "CLOSED_SAFE", label: "美股周末休市" };
+  } else if (us.minutes >= 9 * 60 + 30 && us.minutes < 16 * 60) {
+    usInfo = { market: "US", state: "TRADING", label: "美股常规盘中" };
+  } else if (us.minutes >= 3 * 60 && us.minutes < 9 * 60 + 30) {
+    usInfo = { market: "US", state: "PRE_OPEN_RISK", label: "美股盘前高危窗" };
+  } else if (us.minutes >= 16 * 60 && us.minutes < 20 * 60) {
+    usInfo = { market: "US", state: "POST_MARKET", label: "美股盘后交易" };
+  } else {
+    usInfo = { market: "US", state: "CLOSED_SAFE", label: "美股夜盘休市" };
+  }
+
+  const eu = getTzParts(nowMs, "Europe/Paris");
+  let euInfo: MarketSessionInfo;
+  if (eu.weekday === 0 || eu.weekday === 6) {
+    euInfo = { market: "EU", state: "CLOSED_SAFE", label: "欧股周末休市" };
+  } else if (eu.minutes >= 9 * 60 && eu.minutes < 17 * 60 + 30) {
+    euInfo = { market: "EU", state: "TRADING", label: "欧股盘中交易" };
+  } else if (eu.minutes >= 8 * 60 + 30 && eu.minutes < 9 * 60) {
+    euInfo = { market: "EU", state: "PRE_OPEN_RISK", label: "欧股即将开盘" };
+  } else {
+    euInfo = { market: "EU", state: "CLOSED_SAFE", label: "欧股休市安全窗" };
+  }
+
+  return {
+    US: usInfo,
+    HK: hkInfo,
+    EU: euInfo,
+    CRYPTO: { market: "CRYPTO", state: "24_7", label: "7×24 全天" },
   };
-  try {
-    const pairs = [
-      ["BTC", "BTCUSDT"],
-      ["ETH", "ETHUSDT"],
-      ["SOL", "SOLUSDT"],
-      ["PAXG", "PAXGUSDT"],
-    ] as const;
-    await Promise.all(
-      pairs.map(async ([k, sym]) => {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 6000);
-        try {
-          const r = await fetch(
-            `https://data-api.binance.vision/api/v3/ticker/price?symbol=${sym}`,
-            { signal: ctrl.signal, cache: "no-store" }
-          );
-          if (r.ok) {
-            const j = await r.json();
-            const px = Number(j?.price);
-            if (Number.isFinite(px) && px > 0) out[k] = px;
-          }
-        } catch {
-        } finally {
-          clearTimeout(t);
+}
+
+/** 计算「昨晚 20:00 (UTC+8)」时间戳，用于对比昨晚至今涨跌幅与振幅。 */
+function getLastNight20Utc8Ms(nowMs: number): number {
+  const utc8 = new Date(nowMs + 8 * 3600_000);
+  const y = utc8.getUTCFullYear();
+  const m = utc8.getUTCMonth();
+  const d = utc8.getUTCDate();
+  const hr = utc8.getUTCHours();
+  // 若当前 UTC+8 还没到今晚 20:00，则“昨晚 20:00”为昨天 20:00 UTC+8 (= 昨天 12:00 UTC)；否则为今晚 20:00 前 24h
+  const targetDayUtc = Date.UTC(y, m, hr >= 20 ? d : d - 1, 12, 0, 0);
+  // 若距离上次 20:00 不足 4 小时，回退一天保证窗口有效
+  return nowMs - targetDayUtc < 4 * 3600_000 ? targetDayUtc - 86_400_000 : targetDayUtc;
+}
+
+/** 从 Binance + OKX 拉取 BTC/ETH/SOL/PAXG/OKB 近 24h 与昨晚至今 1h K 线（90s 缓存）。 */
+async function fetchCrypto1hPulses(force = false): Promise<Record<string, CryptoPulseData>> {
+  const cache = getCache();
+  const now = Date.now();
+  if (!force && Object.keys(cache.crypto1hMap).length > 0 && now - cache.crypto1hFetchedAt < CRYPTO_1H_TTL_MS) {
+    return cache.crypto1hMap;
+  }
+
+  const out: Record<string, CryptoPulseData> = {
+    ...cache.crypto1hMap,
+  };
+  const lastNightMs = getLastNight20Utc8Ms(now);
+
+  const binancePairs = [
+    ["BTC", "BTCUSDT"],
+    ["ETH", "ETHUSDT"],
+    ["SOL", "SOLUSDT"],
+    ["PAXG", "PAXGUSDT"],
+  ] as const;
+
+  await Promise.all([
+    ...binancePairs.map(async ([key, sym]) => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 7000);
+      try {
+        const res = await fetch(
+          `https://data-api.binance.vision/api/v3/klines?symbol=${sym}&interval=1h&limit=36`,
+          { signal: ctrl.signal, cache: "no-store" }
+        );
+        if (!res.ok) return;
+        const arr: any[] = await res.json();
+        if (!Array.isArray(arr) || arr.length === 0) return;
+        const k24 = arr.slice(-24);
+        const kNight = arr.filter((k) => Number(k[0]) >= lastNightMs);
+        const calc = (ks: any[]) => {
+          if (!ks.length) return { chg: null, amp: null, close: 0 };
+          const open = Number(ks[0][1]);
+          const close = Number(ks[ks.length - 1][4]);
+          const high = Math.max(...ks.map((k) => Number(k[2])));
+          const low = Math.min(...ks.map((k) => Number(k[3])));
+          return {
+            close,
+            chg: open > 0 ? ((close - open) / open) * 100 : null,
+            amp: low > 0 ? ((high - low) / low) * 100 : null,
+          };
+        };
+        const s24 = calc(k24);
+        const sNight = calc(kNight.length ? kNight : k24.slice(-16));
+        if (s24.close > 0) {
+          out[key] = {
+            price: s24.close,
+            chg24hPct: s24.chg !== null ? Number(s24.chg.toFixed(2)) : null,
+            amp24hPct: s24.amp !== null ? Number(s24.amp.toFixed(2)) : null,
+            sinceLastNightChgPct: sNight.chg !== null ? Number(sNight.chg.toFixed(2)) : null,
+            sinceLastNightAmpPct: sNight.amp !== null ? Number(sNight.amp.toFixed(2)) : null,
+          };
         }
-      })
-    );
-  } catch {}
+      } catch {
+      } finally {
+        clearTimeout(t);
+      }
+    }),
+    // OKB 公开 K 线（无需 API Key）
+    (async () => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 7000);
+      try {
+        const res = await fetch(
+          "https://www.okx.com/api/v5/market/candles?instId=OKB-USDT&bar=1H&limit=36",
+          { signal: ctrl.signal, cache: "no-store" }
+        );
+        if (!res.ok) return;
+        const j = await res.json();
+        const arr: any[] = Array.isArray(j?.data) ? [...j.data].reverse() : [];
+        if (!arr.length) return;
+        const k24 = arr.slice(-24);
+        const kNight = arr.filter((k) => Number(k[0]) >= lastNightMs);
+        const calc = (ks: any[]) => {
+          if (!ks.length) return { chg: null, amp: null, close: 0 };
+          const open = Number(ks[0][1]);
+          const close = Number(ks[ks.length - 1][4]);
+          const high = Math.max(...ks.map((k) => Number(k[2])));
+          const low = Math.min(...ks.map((k) => Number(k[3])));
+          return {
+            close,
+            chg: open > 0 ? ((close - open) / open) * 100 : null,
+            amp: low > 0 ? ((high - low) / low) * 100 : null,
+          };
+        };
+        const s24 = calc(k24);
+        const sNight = calc(kNight.length ? kNight : k24.slice(-16));
+        if (s24.close > 0) {
+          out["OKB"] = {
+            price: s24.close,
+            chg24hPct: s24.chg !== null ? Number(s24.chg.toFixed(2)) : null,
+            amp24hPct: s24.amp !== null ? Number(s24.amp.toFixed(2)) : null,
+            sinceLastNightChgPct: sNight.chg !== null ? Number(sNight.chg.toFixed(2)) : null,
+            sinceLastNightAmpPct: sNight.amp !== null ? Number(sNight.amp.toFixed(2)) : null,
+          };
+        }
+      } catch {
+      } finally {
+        clearTimeout(t);
+      }
+    })(),
+  ]);
+
+  cache.crypto1hMap = out;
+  cache.crypto1hFetchedAt = now;
   return out;
 }
 
-/** 读取所有 wXXXx (ERC-4626) 股息包装乘数 convertToAssets(1e18)，10 分钟缓存。 */
+/** 拉取 BTC/ETH/SOL/PAXG/OKB 近 7 日平均日振幅 ADR（30 分钟缓存）。 */
+async function fetchCrypto7dAdr(): Promise<Record<string, number>> {
+  const cache = getCache();
+  const now = Date.now();
+  if (Object.keys(cache.cryptoAdrMap).length > 0 && now - cache.cryptoAdrFetchedAt < HIST_VOL_TTL_MS) {
+    return cache.cryptoAdrMap;
+  }
+  const out: Record<string, number> = { ...cache.cryptoAdrMap };
+  const binancePairs = [
+    ["BTC", "BTCUSDT"],
+    ["ETH", "ETHUSDT"],
+    ["SOL", "SOLUSDT"],
+    ["PAXG", "PAXGUSDT"],
+  ] as const;
+
+  await Promise.all([
+    ...binancePairs.map(async ([key, sym]) => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 7000);
+      try {
+        const res = await fetch(
+          `https://data-api.binance.vision/api/v3/klines?symbol=${sym}&interval=1d&limit=8`,
+          { signal: ctrl.signal, cache: "no-store" }
+        );
+        if (!res.ok) return;
+        const arr: any[] = await res.json();
+        const completed = arr.slice(0, -1);
+        const amps = completed
+          .map((k) => {
+            const hi = Number(k[2]);
+            const lo = Number(k[3]);
+            return lo > 0 ? ((hi - lo) / lo) * 100 : 0;
+          })
+          .filter((x) => x > 0);
+        if (amps.length) {
+          out[key] = Number((amps.reduce((a, b) => a + b, 0) / amps.length).toFixed(2));
+        }
+      } catch {
+      } finally {
+        clearTimeout(t);
+      }
+    }),
+    (async () => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 7000);
+      try {
+        const res = await fetch(
+          "https://www.okx.com/api/v5/market/candles?instId=OKB-USDT&bar=1D&limit=8",
+          { signal: ctrl.signal, cache: "no-store" }
+        );
+        if (!res.ok) return;
+        const j = await res.json();
+        const arr: any[] = Array.isArray(j?.data) ? j.data.slice(1) : [];
+        const amps = arr
+          .map((k) => {
+            const hi = Number(k[2]);
+            const lo = Number(k[3]);
+            return lo > 0 ? ((hi - lo) / lo) * 100 : 0;
+          })
+          .filter((x) => x > 0);
+        if (amps.length) {
+          out["OKB"] = Number((amps.reduce((a, b) => a + b, 0) / amps.length).toFixed(2));
+        }
+      } catch {
+      } finally {
+        clearTimeout(t);
+      }
+    })(),
+  ]);
+
+  cache.cryptoAdrMap = out;
+  cache.cryptoAdrFetchedAt = now;
+  return out;
+}
+
+/** 批量拉取 GeckoTerminal X Layer 全部 51 个池的真实 24h/6h 成交量与价格变化（仅 2 次 HTTP 请求，90s 缓存）。 */
+async function fetchGeckoTerminalXLayerPools(force = false): Promise<Record<string, GeckoPoolStat>> {
+  const cache = getCache();
+  const now = Date.now();
+  if (!force && Object.keys(cache.geckoMap).length > 0 && now - cache.geckoFetchedAt < GT_TTL_MS) {
+    return cache.geckoMap;
+  }
+
+  const out: Record<string, GeckoPoolStat> = {};
+  const addrs = OKX_XLAYER_POOLS.map((p) => p.poolAddress.toLowerCase());
+  const batches: string[][] = [];
+  for (let i = 0; i < addrs.length; i += 30) {
+    batches.push(addrs.slice(i, i + 30));
+  }
+
+  await Promise.all(
+    batches.map(async (batch) => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 9000);
+      try {
+        const res = await fetch(
+          `https://api.geckoterminal.com/api/v2/networks/x-layer/pools/multi/${batch.join(",")}`,
+          {
+            headers: { Accept: "application/json", "User-Agent": "lp-monitor/1.0" },
+            signal: ctrl.signal,
+            cache: "no-store",
+          }
+        );
+        if (!res.ok) return;
+        const j = await res.json();
+        for (const item of j?.data || []) {
+          const attr = item?.attributes;
+          const addr = String(attr?.address || "").toLowerCase();
+          if (!addr) continue;
+          const v24 = Number(attr?.volume_usd?.h24);
+          const v6 = Number(attr?.volume_usd?.h6);
+          const c24 = Number(attr?.price_change_percentage?.h24);
+          const c6 = Number(attr?.price_change_percentage?.h6);
+          out[addr] = {
+            vol24hUsd: Number.isFinite(v24) ? v24 : 0,
+            vol6hUsd: Number.isFinite(v6) ? v6 : 0,
+            chg24hPct: Number.isFinite(c24) ? Number(c24.toFixed(2)) : null,
+            chg6hPct: Number.isFinite(c6) ? Number(c6.toFixed(2)) : null,
+          };
+        }
+      } catch {
+      } finally {
+        clearTimeout(t);
+      }
+    })
+  );
+
+  if (Object.keys(out).length > 0) {
+    cache.geckoMap = out;
+    cache.geckoFetchedAt = now;
+  }
+  return cache.geckoMap;
+}
+
+/** 一次 Multicall3 读取所有 wXXXx (ERC-4626) 股息包装乘数 convertToAssets(1e18)（30 分钟缓存）。 */
 async function fetchWrappedRwaMultipliers(): Promise<Record<string, number>> {
   const cache = getCache();
   const now = Date.now();
@@ -223,41 +645,65 @@ async function fetchWrappedRwaMultipliers(): Promise<Record<string, number>> {
     if (p.token0Symbol.startsWith("w")) wrappedAddrs.add(p.token0);
     if (p.token1Symbol.startsWith("w")) wrappedAddrs.add(p.token1);
   }
+  const list = Array.from(wrappedAddrs);
   const oneE18 = 10n ** 18n;
   const out: Record<string, number> = {};
-  await mapConcurrent(Array.from(wrappedAddrs), 12, async (addr) => {
-    try {
-      const assets = await xlayerClient.readContract({
+
+  try {
+    const res = await xlayerClient.multicall({
+      contracts: list.map((addr) => ({
         address: addr as Address,
         abi: ERC4626_ABI,
-        functionName: "convertToAssets",
-        args: [oneE18],
-      });
-      const m = Number(formatUnits(assets, 18));
-      out[addr] = Number.isFinite(m) && m > 0.5 && m < 5 ? m : 1;
-    } catch {
-      out[addr] = 1;
-    }
-  });
+        functionName: "convertToAssets" as const,
+        args: [oneE18] as const,
+      })),
+      allowFailure: true,
+    });
+    res.forEach((r, idx) => {
+      const addr = list[idx];
+      if (r.status === "success") {
+        const m = Number(formatUnits(r.result as bigint, 18));
+        out[addr] = Number.isFinite(m) && m > 0.5 && m < 5 ? m : 1;
+      } else {
+        out[addr] = 1;
+      }
+    });
+  } catch {
+    for (const addr of list) out[addr] = cache.multMap[addr] ?? 1;
+  }
+
   cache.multMap = out;
   cache.multFetchedAt = now;
   return out;
 }
 
-interface RealStockQuoteUsd {
-  ticker: string;
-  market: "US" | "HK" | "EU" | "ETF";
-  regUsd: number;
-  extUsd: number;
-  session: "PRE" | "POST" | "REGULAR";
-  extTime: string | null;
-}
+const MACRO_YF_SPECS: Array<{ ticker: string; symbol: string; label: string; category: "FUTURES" | "INDEX" }> = [
+  { ticker: "ES=F", symbol: "ES=F", label: "标普期货", category: "FUTURES" },
+  { ticker: "NQ=F", symbol: "NQ=F", label: "纳指期货", category: "FUTURES" },
+  { ticker: "GC=F", symbol: "GC=F", label: "COMEX黄金", category: "FUTURES" },
+  { ticker: "SI=F", symbol: "SI=F", label: "COMEX白银", category: "FUTURES" },
+  { ticker: "^HSI", symbol: "^HSI", label: "恒生指数", category: "INDEX" },
+];
 
-/** 并行从 Yahoo Finance 拉取全部美股/港股/欧股常规盘与盘前/盘后报价，并换算为 USD。 */
-async function fetchRealStockQuotes(): Promise<Record<string, RealStockQuoteUsd>> {
+/** 并行从 Yahoo Finance 拉取全部美股/港股/欧股实时报价（含盘前/盘后）+ 5 大宏观期货风向标（3 分钟缓存）。 */
+async function fetchRealStockQuotesAndMacro(force = false): Promise<{
+  quotes: Record<string, RealStockQuoteUsd>;
+  macroFutures: MacroAssetPulse[];
+}> {
+  const cache = getCache();
+  const now = Date.now();
+  if (
+    !force &&
+    Object.keys(cache.yfLive.quotes).length > 0 &&
+    now - cache.yfLiveFetchedAt < YF_LIVE_TTL_MS
+  ) {
+    return cache.yfLive;
+  }
+
   const uniqueTickers = Array.from(
     new Set([
       ...Object.values(RWA_YAHOO_TICKERS).map((x) => x.ticker),
+      ...MACRO_YF_SPECS.map((x) => x.ticker),
       "HKD=X",
       "EURUSD=X",
       "GBPUSD=X",
@@ -269,6 +715,9 @@ async function fetchRealStockQuotes(): Promise<Record<string, RealStockQuoteUsd>
     currency: string;
     reg: number;
     ext: number;
+    prevClose: number;
+    dayHigh: number;
+    dayLow: number;
     session: "PRE" | "POST" | "REGULAR";
     extTime: string | null;
   }
@@ -279,7 +728,7 @@ async function fetchRealStockQuotes(): Promise<Record<string, RealStockQuoteUsd>
     try {
       const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
         ticker
-      )}?interval=5m&range=1d&includePrePost=true`;
+      )}?interval=15m&range=1d&includePrePost=true`;
       const res = await fetch(url, {
         headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
         signal: ctrl.signal,
@@ -320,6 +769,9 @@ async function fetchRealStockQuotes(): Promise<Record<string, RealStockQuoteUsd>
         currency: String(meta?.currency || "USD"),
         reg,
         ext,
+        prevClose: Number(meta?.chartPreviousClose || meta?.previousClose) || 0,
+        dayHigh: Number(meta?.regularMarketDayHigh) || 0,
+        dayLow: Number(meta?.regularMarketDayLow) || 0,
         session,
         extTime,
       };
@@ -348,38 +800,167 @@ async function fetchRealStockQuotes(): Promise<Record<string, RealStockQuoteUsd>
     return val;
   };
 
-  const out: Record<string, RealStockQuoteUsd> = {};
+  const quotes: Record<string, RealStockQuoteUsd> = {};
   for (const [cleanKey, meta] of Object.entries(RWA_YAHOO_TICKERS)) {
     const q = rawByTicker[meta.ticker];
     if (!q) continue;
-    out[cleanKey] = {
+    const chgPct = q.prevClose > 0 ? Number((((q.ext - q.prevClose) / q.prevClose) * 100).toFixed(2)) : null;
+    quotes[cleanKey] = {
       ticker: meta.ticker,
       market: meta.market,
       regUsd: toUsd(q.reg, q.currency),
       extUsd: toUsd(q.ext, q.currency),
       session: q.session,
       extTime: q.extTime,
+      chgPct,
     };
   }
-  return out;
+
+  const macroFutures: MacroAssetPulse[] = MACRO_YF_SPECS.map((spec) => {
+    const q = rawByTicker[spec.ticker];
+    if (!q) {
+      return {
+        symbol: spec.symbol,
+        label: spec.label,
+        category: spec.category,
+        price: 0,
+        chgPct: null,
+        amp24hPct: null,
+        sinceLastNightChgPct: null,
+        sinceLastNightAmpPct: null,
+        adrPct: null,
+        extTime: null,
+      };
+    }
+    const chgPct = q.prevClose > 0 ? Number((((q.ext - q.prevClose) / q.prevClose) * 100).toFixed(2)) : null;
+    const ampPct = q.dayHigh > 0 && q.dayLow > 0 ? Number((((q.dayHigh - q.dayLow) / q.dayLow) * 100).toFixed(2)) : null;
+    return {
+      symbol: spec.symbol,
+      label: spec.label,
+      category: spec.category,
+      price: q.ext,
+      chgPct,
+      amp24hPct: ampPct,
+      sinceLastNightChgPct: chgPct,
+      sinceLastNightAmpPct: ampPct,
+      adrPct: null,
+      extTime: q.extTime,
+    };
+  }).filter((m) => m.price > 0);
+
+  if (Object.keys(quotes).length > 0) {
+    cache.yfLive = { quotes, macroFutures };
+    cache.yfLiveFetchedAt = now;
+  }
+  return cache.yfLive;
+}
+
+/** 拉取全部股票与商品期货近 7 个交易日日线（用于计算 5d ADR 及股-指配对比价波动率，30 分钟缓存）。 */
+async function fetchYahooHistoricalVol(): Promise<Record<string, HistVolEntry>> {
+  const cache = getCache();
+  const now = Date.now();
+  if (Object.keys(cache.yfHistMap).length > 0 && now - cache.yfHistFetchedAt < HIST_VOL_TTL_MS) {
+    return cache.yfHistMap;
+  }
+
+  const uniqueTickers = Array.from(
+    new Set([
+      ...Object.values(RWA_YAHOO_TICKERS).map((x) => x.ticker),
+      "GC=F",
+      "SI=F",
+      "ES=F",
+      "NQ=F",
+      "^HSI",
+    ])
+  );
+
+  const out: Record<string, HistVolEntry> = { ...cache.yfHistMap };
+  await mapConcurrent(uniqueTickers, 12, async (ticker) => {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 7000);
+    try {
+      const res = await fetch(
+        `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=10d`,
+        { headers: { "User-Agent": "Mozilla/5.0" }, signal: ctrl.signal, cache: "no-store" }
+      );
+      if (!res.ok) return;
+      const j = await res.json();
+      const r = j?.chart?.result?.[0];
+      const ts: number[] = r?.timestamp || [];
+      const q = r?.indicators?.quote?.[0] || {};
+      const highs: (number | null)[] = q.high || [];
+      const lows: (number | null)[] = q.low || [];
+      const closes: (number | null)[] = q.close || [];
+      const amps: number[] = [];
+      const closesByDate: Record<string, number> = {};
+      for (let i = 0; i < ts.length; i++) {
+        const d = new Date(ts[i] * 1000).toISOString().slice(0, 10);
+        if (closes[i] && Number(closes[i]) > 0) closesByDate[d] = Number(closes[i]);
+        if (highs[i] && lows[i] && Number(lows[i]) > 0) {
+          amps.push(((Number(highs[i]) - Number(lows[i])) / Number(lows[i])) * 100);
+        }
+      }
+      const last5 = amps.slice(-5);
+      out[ticker] = {
+        adr5dPct: last5.length ? Number((last5.reduce((a, b) => a + b, 0) / last5.length).toFixed(2)) : null,
+        maxAmp5dPct: last5.length ? Number(Math.max(...last5).toFixed(2)) : null,
+        closesByDate,
+      };
+    } catch {
+    } finally {
+      clearTimeout(t);
+    }
+  });
+
+  if (Object.keys(out).length > 0) {
+    cache.yfHistMap = out;
+    cache.yfHistFetchedAt = now;
+  }
+  return cache.yfHistMap;
+}
+
+/** 计算两个历史收盘序列的日均比价波动率 (%)（用于 AMZN/QQQ、JNJ/SPY、PAXG/SLV 等配对池）。 */
+function computePairRatioAdr(
+  a?: HistVolEntry,
+  b?: HistVolEntry
+): { ratioAdrPct: number | null; ratioMax5dPct: number | null } {
+  if (!a || !b) return { ratioAdrPct: null, ratioMax5dPct: null };
+  const dates = Object.keys(a.closesByDate)
+    .filter((d) => b.closesByDate[d] && b.closesByDate[d] > 0)
+    .sort();
+  if (dates.length < 3) return { ratioAdrPct: null, ratioMax5dPct: null };
+  const ratios = dates.map((d) => a.closesByDate[d] / b.closesByDate[d]);
+  const moves: number[] = [];
+  for (let i = 1; i < ratios.length; i++) {
+    if (ratios[i - 1] > 0) {
+      moves.push(Math.abs((ratios[i] - ratios[i - 1]) / ratios[i - 1]) * 100);
+    }
+  }
+  const last5 = moves.slice(-5);
+  if (!last5.length) return { ratioAdrPct: null, ratioMax5dPct: null };
+  // 收盘对收盘波动约为日内高低振幅的 ~0.8 倍，乘 1.25 折算为等效日内振幅
+  const avgCloseMove = last5.reduce((x, y) => x + y, 0) / last5.length;
+  return {
+    ratioAdrPct: Number((avgCloseMove * 1.25).toFixed(2)),
+    ratioMax5dPct: Number((Math.max(...last5) * 1.25).toFixed(2)),
+  };
 }
 
 function cleanRwaBaseKey(sym: string): string {
   return sym.replace(/^w/, "").replace(/[xy]$/, "");
 }
 
-interface OkxRemotePoolInfo {
-  tvl: number;
-  baseApyPct: number;
-  bonusApyPct: number;
-  totalApyPct: number;
-}
-
-/** 拉取 OKX X-Liquidity 活动页实时 TVL 与 APY（优雅降级，不影响链上主流程）。 */
-async function fetchOkxEventMetrics(): Promise<{
+/** 拉取 OKX X-Liquidity 活动页实时 TVL 与 APY（3 分钟缓存，优雅降级）。 */
+async function fetchOkxEventMetrics(force = false): Promise<{
   ok: boolean;
   byName: Record<string, OkxRemotePoolInfo>;
 }> {
+  const cache = getCache();
+  const now = Date.now();
+  if (!force && cache.okxEvent.ok && now - cache.okxEventFetchedAt < OKX_EVENT_TTL_MS) {
+    return cache.okxEvent;
+  }
+
   const byName: Record<string, OkxRemotePoolInfo> = {};
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 9000);
@@ -391,15 +972,13 @@ async function fetchOkxEventMetrics(): Promise<{
       signal: ctrl.signal,
       cache: "no-store",
     });
-    if (!res.ok) return { ok: false, byName };
+    if (!res.ok) return cache.okxEvent;
     const html = await res.text();
-    // 精确提取 window.__INIT_STATE__.appContext = parseData("...", ...) 中的 JSON 字符串
     const marker = "window.__INIT_STATE__.appContext = parseData(";
     const startIdx = html.indexOf(marker);
-    if (startIdx === -1) return { ok: false, byName };
+    if (startIdx === -1) return cache.okxEvent;
     const quoteStart = html.indexOf('"', startIdx + marker.length);
-    if (quoteStart === -1) return { ok: false, byName };
-    // 扫描转义双引号找到闭合引号
+    if (quoteStart === -1) return cache.okxEvent;
     let i = quoteStart + 1;
     let escaped = false;
     while (i < html.length) {
@@ -413,7 +992,7 @@ async function fetchOkxEventMetrics(): Promise<{
       }
       i++;
     }
-    if (i >= html.length) return { ok: false, byName };
+    if (i >= html.length) return cache.okxEvent;
     const literal = html.slice(quoteStart, i + 1);
     const jsonText = JSON.parse(literal) as string;
     const parsed = JSON.parse(jsonText);
@@ -439,9 +1018,14 @@ async function fetchOkxEventMetrics(): Promise<{
         }
       }
     }
-    return { ok: Object.keys(byName).length > 5, byName };
+    const ok = Object.keys(byName).length > 5;
+    if (ok) {
+      cache.okxEvent = { ok: true, byName };
+      cache.okxEventFetchedAt = now;
+    }
+    return cache.okxEvent;
   } catch {
-    return { ok: false, byName };
+    return cache.okxEvent;
   } finally {
     clearTimeout(timer);
   }
@@ -455,7 +1039,117 @@ function decodeProtocolFeeShare(feeProtocol: number): number {
   return (p0 + p1) / 2;
 }
 
-/** 实时拉取全部 51 个 OKX X-Liquidity V3 池的链上数据与集中度分析。 */
+/** 批量 Multicall3 读取全部 51 个 V3 池的 slot0 / liquidity / 双币余额（仅 3 次 RPC 调用，较逐个调用提速 ~8x）。 */
+async function readAllPoolsViaMulticall() {
+  const CHUNK_POOLS = 17; // 17 * 4 = 68 sub-calls per Multicall3
+  const out: Array<{
+    meta: OkxXLayerPoolMeta;
+    ok: boolean;
+    sqrtPriceX96: bigint;
+    currentTick: number;
+    feeProtocol: number;
+    liq: bigint;
+    price0In1: number;
+    bal0: number;
+    bal1: number;
+    effConc: number;
+  }> = [];
+
+  const chunks: OkxXLayerPoolMeta[][] = [];
+  for (let i = 0; i < OKX_XLAYER_POOLS.length; i += CHUNK_POOLS) {
+    chunks.push(OKX_XLAYER_POOLS.slice(i, i + CHUNK_POOLS));
+  }
+
+  const chunkResults = await Promise.all(
+    chunks.map(async (chunk) => {
+      const contracts: any[] = [];
+      for (const meta of chunk) {
+        const pool = meta.poolAddress as Address;
+        const t0 = meta.token0 as Address;
+        const t1 = meta.token1 as Address;
+        contracts.push(
+          { address: pool, abi: V3_POOL_ABI, functionName: "slot0" },
+          { address: pool, abi: V3_POOL_ABI, functionName: "liquidity" },
+          { address: t0, abi: ERC20_ABI, functionName: "balanceOf", args: [pool] },
+          { address: t1, abi: ERC20_ABI, functionName: "balanceOf", args: [pool] }
+        );
+      }
+
+      try {
+        const mcRes = await xlayerClient.multicall({ contracts, allowFailure: true });
+        return chunk.map((meta, idx) => {
+          const rSlot0 = mcRes[idx * 4];
+          const rLiq = mcRes[idx * 4 + 1];
+          const rB0 = mcRes[idx * 4 + 2];
+          const rB1 = mcRes[idx * 4 + 3];
+          if (
+            rSlot0?.status !== "success" ||
+            rLiq?.status !== "success" ||
+            rB0?.status !== "success" ||
+            rB1?.status !== "success"
+          ) {
+            return {
+              meta,
+              ok: false,
+              sqrtPriceX96: 0n,
+              currentTick: 0,
+              feeProtocol: 68,
+              liq: 0n,
+              price0In1: 0,
+              bal0: 0,
+              bal1: 0,
+              effConc: 0,
+            };
+          }
+          const slot0 = rSlot0.result as readonly [bigint, number, number, number, number, number, boolean];
+          const liq = rLiq.result as bigint;
+          const b0 = rB0.result as bigint;
+          const b1 = rB1.result as bigint;
+          const sqrtPriceX96 = slot0[0];
+          const currentTick = Number(slot0[1]);
+          const feeProtocol = Number(slot0[5]);
+          const S = Number(sqrtPriceX96) / Number(Q96);
+          const price0In1 = S * S * Math.pow(10, meta.dec0 - meta.dec1);
+          const bal0 = Number(formatUnits(b0, meta.dec0));
+          const bal1 = Number(formatUnits(b1, meta.dec1));
+          const virtualFullRaw1 = 2 * Number(liq) * S;
+          const actualPoolRaw1 = Number(b0) * S * S + Number(b1);
+          const effConc = actualPoolRaw1 > 0 ? virtualFullRaw1 / actualPoolRaw1 : 0;
+          return {
+            meta,
+            ok: true,
+            sqrtPriceX96,
+            currentTick,
+            feeProtocol,
+            liq,
+            price0In1,
+            bal0,
+            bal1,
+            effConc,
+          };
+        });
+      } catch {
+        return chunk.map((meta) => ({
+          meta,
+          ok: false,
+          sqrtPriceX96: 0n,
+          currentTick: 0,
+          feeProtocol: 68,
+          liq: 0n,
+          price0In1: 0,
+          bal0: 0,
+          bal1: 0,
+          effConc: 0,
+        }));
+      }
+    })
+  );
+
+  for (const list of chunkResults) out.push(...list);
+  return out;
+}
+
+/** 实时拉取全部 51 个 OKX X-Liquidity V3 池的链上数据、真实 24h 成交量、宏观波动率与动态推荐评分。 */
 export async function fetchOkxXLayerPoolsSnapshot(opts?: {
   force?: boolean;
 }): Promise<OkxPoolsSnapshotResponse> {
@@ -464,249 +1158,556 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
   if (!opts?.force && cache.snapshot && now - cache.fetchedAt < CACHE_TTL_MS) {
     return cache.snapshot;
   }
+  // Singleflight：并发请求复用同一个进行中的 Promise，避免对 VPS 与外部 API 造成重复突刺
+  if (!opts?.force && cache.inflight) {
+    return cache.inflight;
+  }
 
-  const [majorSpot, okxRemote, multMap, realStockQuotes] = await Promise.all([
-    fetchBinanceMajorPrices(),
-    fetchOkxEventMetrics(),
-    fetchWrappedRwaMultipliers(),
-    fetchRealStockQuotes(),
-  ]);
+  const run = (async (): Promise<OkxPoolsSnapshotResponse> => {
+    const force = Boolean(opts?.force);
+    const [
+      crypto1h,
+      cryptoAdr,
+      okxRemote,
+      multMap,
+      yfLive,
+      yfHist,
+      geckoMap,
+      rawReads,
+    ] = await Promise.all([
+      fetchCrypto1hPulses(force),
+      fetchCrypto7dAdr(),
+      fetchOkxEventMetrics(force),
+      fetchWrappedRwaMultipliers(),
+      fetchRealStockQuotesAndMacro(force),
+      fetchYahooHistoricalVol(),
+      fetchGeckoTerminalXLayerPools(force),
+      readAllPoolsViaMulticall(),
+    ]);
 
-  // 并行读取 51 个 V3 池的 slot0 / liquidity / 双币余额
-  const rawReads = await mapConcurrent(OKX_XLAYER_POOLS, 8, async (meta) => {
-    try {
-      const pool = meta.poolAddress as Address;
-      const t0 = meta.token0 as Address;
-      const t1 = meta.token1 as Address;
-      const [slot0, liq, b0, b1] = await Promise.all([
-        xlayerClient.readContract({ address: pool, abi: V3_POOL_ABI, functionName: "slot0" }),
-        xlayerClient.readContract({ address: pool, abi: V3_POOL_ABI, functionName: "liquidity" }),
-        xlayerClient.readContract({ address: t0, abi: ERC20_ABI, functionName: "balanceOf", args: [pool] }),
-        xlayerClient.readContract({ address: t1, abi: ERC20_ABI, functionName: "balanceOf", args: [pool] }),
-      ]);
-      const sqrtPriceX96 = slot0[0];
-      const currentTick = Number(slot0[1]);
-      const feeProtocol = Number(slot0[5]);
-      const S = Number(sqrtPriceX96) / Number(Q96);
-      // 1 token0 = S^2 * 10^(dec0 - dec1) token1
-      const price0In1 = S * S * Math.pow(10, meta.dec0 - meta.dec1);
-      const bal0 = Number(formatUnits(b0, meta.dec0));
-      const bal1 = Number(formatUnits(b1, meta.dec1));
-      const virtualFullRaw1 = 2 * Number(liq) * S;
-      const actualPoolRaw1 = Number(b0) * S * S + Number(b1);
-      const effConc = actualPoolRaw1 > 0 ? virtualFullRaw1 / actualPoolRaw1 : 0;
-      return {
-        meta,
-        ok: true,
-        sqrtPriceX96,
-        currentTick,
-        feeProtocol,
-        liq,
-        price0In1,
-        bal0,
-        bal1,
-        effConc,
-      };
-    } catch {
-      return {
-        meta,
-        ok: false,
-        sqrtPriceX96: 0n,
-        currentTick: 0,
-        feeProtocol: 68,
-        liq: 0n,
-        price0In1: 0,
-        bal0: 0,
-        bal1: 0,
-        effConc: 0,
-      };
-    }
-  });
+    const majorSpot: Record<string, number> = {
+      USDG: 1,
+      USDC: 1,
+      USDT0: 1,
+      BTC: crypto1h.BTC?.price || 60000,
+      ETH: crypto1h.ETH?.price || 1650,
+      SOL: crypto1h.SOL?.price || 120,
+      OKB: crypto1h.OKB?.price || 80,
+      PAXG: crypto1h.PAXG?.price || 3650,
+    };
 
-  // 构建全链 token USD 价格表（先填已知主流币，再用链上池价迭代 2 轮反推全部 RWA 代币实时 USD 单价）
-  const tokenPricesUsd: Record<string, number> = {
-    "0x4ae46a509f6b1d9056937ba4500cb143933d2dc8": 1, // USDG
-    "0xb6ceceab302e2e4948951ee7843fc24e92933061": 1, // USDC
-    "0x779ded0c9e1022225f8e0630b35a9b54be713736": 1, // USDT0
-    "0xb7c00000bcdeef966b20b3d884b98e64d2b06b4f": majorSpot.BTC, // xBTC
-    "0xe7b000003a45145decf8a28fc755ad5ec5ea025a": majorSpot.ETH, // xETH
-    "0x505000008de8748dbd4422ff4687a4fc9beba15b": majorSpot.SOL, // xSOL
-  };
+    const tokenPricesUsd: Record<string, number> = {
+      "0x4ae46a509f6b1d9056937ba4500cb143933d2dc8": 1, // USDG
+      "0xb6ceceab302e2e4948951ee7843fc24e92933061": 1, // USDC
+      "0x779ded0c9e1022225f8e0630b35a9b54be713736": 1, // USDT0
+      "0xb7c00000bcdeef966b20b3d884b98e64d2b06b4f": majorSpot.BTC, // xBTC
+      "0xe7b000003a45145decf8a28fc755ad5ec5ea025a": majorSpot.ETH, // xETH
+      "0x505000008de8748dbd4422ff4687a4fc9beba15b": majorSpot.SOL, // xSOL
+    };
 
-  for (let pass = 0; pass < 3; pass++) {
-    for (const r of rawReads) {
-      if (!r.ok || r.price0In1 <= 0) continue;
-      const a0 = r.meta.token0;
-      const a1 = r.meta.token1;
-      if (tokenPricesUsd[a0] && !tokenPricesUsd[a1]) {
-        tokenPricesUsd[a1] = tokenPricesUsd[a0] / r.price0In1;
-      } else if (tokenPricesUsd[a1] && !tokenPricesUsd[a0]) {
-        tokenPricesUsd[a0] = tokenPricesUsd[a1] * r.price0In1;
+    for (let pass = 0; pass < 3; pass++) {
+      for (const r of rawReads) {
+        if (!r.ok || r.price0In1 <= 0) continue;
+        const a0 = r.meta.token0;
+        const a1 = r.meta.token1;
+        if (tokenPricesUsd[a0] && !tokenPricesUsd[a1]) {
+          tokenPricesUsd[a1] = tokenPricesUsd[a0] / r.price0In1;
+        } else if (tokenPricesUsd[a1] && !tokenPricesUsd[a0]) {
+          tokenPricesUsd[a0] = tokenPricesUsd[a1] * r.price0In1;
+        }
       }
     }
-  }
-  const wokbAddr = "0xe538905cf8410324e03a5a23c1c177a474d59b2b";
-  if (tokenPricesUsd[wokbAddr]) {
-    majorSpot.OKB = tokenPricesUsd[wokbAddr];
-  }
+    const wokbAddr = "0xe538905cf8410324e03a5a23c1c177a474d59b2b";
+    if (!crypto1h.OKB?.price && tokenPricesUsd[wokbAddr]) {
+      majorSpot.OKB = tokenPricesUsd[wokbAddr];
+    }
 
-  /** 根据资产符号返回真实外部报价（美股/港股/欧股/黄金/主流币），用于精确比对折溢价 */
-  const resolveExternalQuote = (
-    sym: string
-  ): {
-    regUsd: number;
-    extUsd: number;
-    ticker: string | null;
-    market: "US" | "HK" | "EU" | "ETF" | "CRYPTO" | null;
-    session: "PRE" | "POST" | "REGULAR" | "24/7";
-    extTime: string | null;
-  } | null => {
-    if (sym === "USDG" || sym === "USDC" || sym === "USDT0") {
-      return { regUsd: 1, extUsd: 1, ticker: null, market: null, session: "24/7", extTime: null };
-    }
-    if (sym === "xBTC") {
-      return { regUsd: majorSpot.BTC, extUsd: majorSpot.BTC, ticker: "BTCUSDT", market: "CRYPTO", session: "24/7", extTime: null };
-    }
-    if (sym === "xETH") {
-      return { regUsd: majorSpot.ETH, extUsd: majorSpot.ETH, ticker: "ETHUSDT", market: "CRYPTO", session: "24/7", extTime: null };
-    }
-    if (sym === "xSOL") {
-      return { regUsd: majorSpot.SOL, extUsd: majorSpot.SOL, ticker: "SOLUSDT", market: "CRYPTO", session: "24/7", extTime: null };
-    }
-    const baseKey = cleanRwaBaseKey(sym);
-    if (baseKey === "PAXG") {
-      return { regUsd: majorSpot.PAXG, extUsd: majorSpot.PAXG, ticker: "PAXGUSDT", market: "CRYPTO", session: "24/7", extTime: null };
-    }
-    const q = realStockQuotes[baseKey];
-    if (!q) return null;
-    return {
-      regUsd: q.regUsd,
-      extUsd: q.extUsd,
-      ticker: q.ticker,
-      market: q.market,
-      session: q.session,
-      extTime: q.extTime,
+    const marketSessions = computeMarketSessions(now);
+
+    // 组装跨市场宏观脉搏（Crypto + Futures + HSI）
+    const cryptoPulseList: MacroAssetPulse[] = [
+      { key: "BTC", label: "BTC" },
+      { key: "ETH", label: "ETH" },
+      { key: "SOL", label: "SOL" },
+      { key: "OKB", label: "OKB" },
+      { key: "PAXG", label: "PAXG黄金" },
+    ]
+      .filter((x) => crypto1h[x.key]?.price)
+      .map((x) => ({
+        symbol: x.key,
+        label: x.label,
+        category: "CRYPTO" as const,
+        price: crypto1h[x.key].price,
+        chgPct: crypto1h[x.key].chg24hPct,
+        amp24hPct: crypto1h[x.key].amp24hPct,
+        sinceLastNightChgPct: crypto1h[x.key].sinceLastNightChgPct,
+        sinceLastNightAmpPct: crypto1h[x.key].sinceLastNightAmpPct,
+        adrPct: cryptoAdr[x.key] ?? null,
+        extTime: null,
+      }));
+
+    const macroFuturesWithAdr: MacroAssetPulse[] = yfLive.macroFutures.map((mf) => ({
+      ...mf,
+      adrPct: yfHist[mf.symbol]?.adr5dPct ?? mf.adrPct,
+    }));
+    const macroPulse: MacroAssetPulse[] = [...cryptoPulseList, ...macroFuturesWithAdr];
+
+    const futBySym: Record<string, MacroAssetPulse> = {};
+    for (const m of macroFuturesWithAdr) futBySym[m.symbol] = m;
+    const nqChg = futBySym["NQ=F"]?.chgPct ?? 0;
+    const gcChg = futBySym["GC=F"]?.chgPct ?? 0;
+    const siChg = futBySym["SI=F"]?.chgPct ?? 0;
+
+    const realStockQuotes = yfLive.quotes;
+
+    const resolveExternalQuote = (
+      sym: string
+    ): {
+      regUsd: number;
+      extUsd: number;
+      ticker: string | null;
+      yfTicker: string | null;
+      cryptoKey: string | null;
+      market: "US" | "HK" | "EU" | "ETF" | "CRYPTO" | null;
+      session: "PRE" | "POST" | "REGULAR" | "24/7";
+      extTime: string | null;
+      chgPct: number | null;
+    } | null => {
+      if (sym === "USDG" || sym === "USDC" || sym === "USDT0") {
+        return {
+          regUsd: 1,
+          extUsd: 1,
+          ticker: null,
+          yfTicker: null,
+          cryptoKey: null,
+          market: null,
+          session: "24/7",
+          extTime: null,
+          chgPct: 0,
+        };
+      }
+      if (sym === "xBTC") {
+        return {
+          regUsd: majorSpot.BTC,
+          extUsd: majorSpot.BTC,
+          ticker: "BTCUSDT",
+          yfTicker: null,
+          cryptoKey: "BTC",
+          market: "CRYPTO",
+          session: "24/7",
+          extTime: null,
+          chgPct: crypto1h.BTC?.chg24hPct ?? null,
+        };
+      }
+      if (sym === "xETH") {
+        return {
+          regUsd: majorSpot.ETH,
+          extUsd: majorSpot.ETH,
+          ticker: "ETHUSDT",
+          yfTicker: null,
+          cryptoKey: "ETH",
+          market: "CRYPTO",
+          session: "24/7",
+          extTime: null,
+          chgPct: crypto1h.ETH?.chg24hPct ?? null,
+        };
+      }
+      if (sym === "xSOL") {
+        return {
+          regUsd: majorSpot.SOL,
+          extUsd: majorSpot.SOL,
+          ticker: "SOLUSDT",
+          yfTicker: null,
+          cryptoKey: "SOL",
+          market: "CRYPTO",
+          session: "24/7",
+          extTime: null,
+          chgPct: crypto1h.SOL?.chg24hPct ?? null,
+        };
+      }
+      if (sym === "WOKB" || sym === "OKB") {
+        return {
+          regUsd: majorSpot.OKB,
+          extUsd: majorSpot.OKB,
+          ticker: "OKBUSDT",
+          yfTicker: null,
+          cryptoKey: "OKB",
+          market: "CRYPTO",
+          session: "24/7",
+          extTime: null,
+          chgPct: crypto1h.OKB?.chg24hPct ?? null,
+        };
+      }
+      const baseKey = cleanRwaBaseKey(sym);
+      if (baseKey === "PAXG") {
+        return {
+          regUsd: majorSpot.PAXG,
+          extUsd: majorSpot.PAXG,
+          ticker: "PAXGUSDT",
+          yfTicker: "GC=F",
+          cryptoKey: "PAXG",
+          market: "CRYPTO",
+          session: "24/7",
+          extTime: null,
+          chgPct: crypto1h.PAXG?.chg24hPct ?? null,
+        };
+      }
+      const q = realStockQuotes[baseKey];
+      if (!q) return null;
+      return {
+        regUsd: q.regUsd,
+        extUsd: q.extUsd,
+        ticker: q.ticker,
+        yfTicker: q.ticker,
+        cryptoKey: null,
+        market: q.market,
+        session: q.session,
+        extTime: q.extTime,
+        chgPct: q.chgPct,
+      };
     };
-  };
 
-  const updatedAt = new Date().toISOString();
-  let realQuotesCount = 0;
-  const pools: OkxLivePoolMetrics[] = rawReads.map((r) => {
-    const m = r.meta;
-    const p0 = tokenPricesUsd[m.token0] || 0;
-    const p1 = tokenPricesUsd[m.token1] || 0;
-    const onchainTvlUsd = r.bal0 * p0 + r.bal1 * p1;
-    const remote = okxRemote.byName[m.name];
-    const tvl = remote?.tvl && remote.tvl > 0 ? remote.tvl : onchainTvlUsd;
-    const baseApyPct = remote?.baseApyPct ?? 0;
-    const bonusApyPct = remote?.bonusApyPct ?? (tvl > 0 ? Math.min(100, (m.okxDailyUsd * 365 / tvl) * 100) : 0);
-    const totalApyPct = remote?.totalApyPct ?? (baseApyPct + bonusApyPct);
+    const updatedAt = new Date(now).toISOString();
+    let realQuotesCount = 0;
 
-    const depth8pctUsd = tvl > 0 && r.effConc > 0 ? tvl * (r.effConc / CONC_8PCT) : 0;
-    const poolDailyLpFeeUsd = (baseApyPct / 100) * tvl / 365;
-    const protocolFeeShare = decodeProtocolFeeShare(r.feeProtocol);
+    const pools: OkxLivePoolMetrics[] = rawReads.map((r) => {
+      const m = r.meta;
+      const p0 = tokenPricesUsd[m.token0] || 0;
+      const p1 = tokenPricesUsd[m.token1] || 0;
+      const onchainTvlUsd = r.bal0 * p0 + r.bal1 * p1;
+      const remote = okxRemote.byName[m.name];
+      const tvl = remote?.tvl && remote.tvl > 0 ? remote.tvl : onchainTvlUsd;
+      const baseApyPct = remote?.baseApyPct ?? 0;
+      const bonusApyPct =
+        remote?.bonusApyPct ?? (tvl > 0 ? Math.min(100, ((m.okxDailyUsd * 365) / tvl) * 100) : 0);
+      const totalApyPct = remote?.totalApyPct ?? baseApyPct + bonusApyPct;
 
-    // 统一展示为「1 非主流/RWA = ? 主流币」便于直观操作 95% 主流 + 5% RWA
-    const displayInverted = m.majorSide === "token0";
-    const displayPrice =
-      r.price0In1 > 0 ? (displayInverted ? 1 / r.price0In1 : r.price0In1) : 0;
-    const displayBaseAddr = displayInverted ? m.token1 : m.token0;
-    const displayQuoteAddr = displayInverted ? m.token0 : m.token1;
-    const displayBaseSymbol = displayInverted ? m.token1Symbol : m.token0Symbol;
-    const displayQuoteSymbol = displayInverted ? m.token0Symbol : m.token1Symbol;
+      const depth8pctUsd = tvl > 0 && r.effConc > 0 ? tvl * (r.effConc / CONC_8PCT) : 0;
+      const poolDailyLpFeeUsd = ((baseApyPct / 100) * tvl) / 365;
+      const protocolFeeShare = decodeProtocolFeeShare(r.feeProtocol);
 
-    // 精确扣除 ERC-4626 股息包装乘数：1 wBase = baseMult * Base => 1 Base = (displayPrice / (baseMult / quoteMult)) Quote
-    const baseMult = multMap[displayBaseAddr] ?? 1;
-    const quoteMult = multMap[displayQuoteAddr] ?? 1;
-    const wrapMultiplier = quoteMult > 0 ? baseMult / quoteMult : 1;
-    const unwrappedDexPrice = wrapMultiplier > 0 ? displayPrice / wrapMultiplier : displayPrice;
+      // GeckoTerminal 真实 24h/6h 成交量与净费
+      const gt = geckoMap[m.poolAddress.toLowerCase()];
+      const vol24hUsd = gt ? gt.vol24hUsd : null;
+      const vol6hUsd = gt ? gt.vol6hUsd : null;
+      const poolChg24hPct = gt ? gt.chg24hPct : null;
+      const poolChg6hPct = gt ? gt.chg6hPct : null;
+      const feeRate = (m.fee || 500) / 1_000_000;
+      const realDailyLpFeeUsd =
+        vol24hUsd !== null ? Number((vol24hUsd * feeRate * (1 - protocolFeeShare)).toFixed(2)) : null;
+      // 仅当 24h 真实全池日费 < $10 且 7d 标称 > max(4x, $25) 时才判定为「7d虚高/已缩量」，避免周日美股休市误伤 NVDA 等高活跃大池
+      const isVolumeInflated7d =
+        realDailyLpFeeUsd !== null &&
+        realDailyLpFeeUsd < 10 &&
+        poolDailyLpFeeUsd > Math.max(realDailyLpFeeUsd * 4, 25);
 
-    // 比对真实外部股价（常规盘 + 盘前/盘后）
-    let realStockTicker: string | null = null;
-    let realMarket: "US" | "HK" | "EU" | "ETF" | "CRYPTO" | null = null;
-    let realRegularPrice: number | null = null;
-    let realExtPrice: number | null = null;
-    let realExtSession: "PRE" | "POST" | "REGULAR" | "24/7" | null = null;
-    let realExtTime: string | null = null;
-    let spreadVsRegularPct: number | null = null;
-    let spreadVsExtPct: number | null = null;
+      const displayInverted = m.majorSide === "token0";
+      const displayPrice =
+        r.price0In1 > 0 ? (displayInverted ? 1 / r.price0In1 : r.price0In1) : 0;
+      const displayBaseAddr = displayInverted ? m.token1 : m.token0;
+      const displayQuoteAddr = displayInverted ? m.token0 : m.token1;
+      const displayBaseSymbol = displayInverted ? m.token1Symbol : m.token0Symbol;
+      const displayQuoteSymbol = displayInverted ? m.token0Symbol : m.token1Symbol;
 
-    if (unwrappedDexPrice > 0) {
+      const baseMult = multMap[displayBaseAddr] ?? 1;
+      const quoteMult = multMap[displayQuoteAddr] ?? 1;
+      const wrapMultiplier = quoteMult > 0 ? baseMult / quoteMult : 1;
+      const unwrappedDexPrice = wrapMultiplier > 0 ? displayPrice / wrapMultiplier : displayPrice;
+
+      let realStockTicker: string | null = null;
+      let realMarket: "US" | "HK" | "EU" | "ETF" | "CRYPTO" | null = null;
+      let realRegularPrice: number | null = null;
+      let realExtPrice: number | null = null;
+      let realExtSession: "PRE" | "POST" | "REGULAR" | "24/7" | null = null;
+      let realExtTime: string | null = null;
+      let spreadVsRegularPct: number | null = null;
+      let spreadVsExtPct: number | null = null;
+
       const bq = resolveExternalQuote(displayBaseSymbol);
       const qq = resolveExternalQuote(displayQuoteSymbol);
-      if (bq && qq && qq.regUsd > 0 && qq.extUsd > 0 && bq.ticker) {
+
+      if (unwrappedDexPrice > 0 && bq && qq && qq.regUsd > 0 && qq.extUsd > 0 && bq.ticker) {
         realStockTicker = qq.ticker ? `${bq.ticker}/${qq.ticker}` : bq.ticker;
         realMarket = bq.market;
         realRegularPrice = bq.regUsd / qq.regUsd;
         realExtPrice = bq.extUsd / qq.extUsd;
         realExtSession = bq.session !== "24/7" ? bq.session : qq.session;
         realExtTime = bq.extTime || qq.extTime;
-        spreadVsRegularPct = Number((((unwrappedDexPrice - realRegularPrice) / realRegularPrice) * 100).toFixed(2));
-        spreadVsExtPct = Number((((unwrappedDexPrice - realExtPrice) / realExtPrice) * 100).toFixed(2));
+        spreadVsRegularPct = Number(
+          (((unwrappedDexPrice - realRegularPrice) / realRegularPrice) * 100).toFixed(2)
+        );
+        spreadVsExtPct = Number(
+          (((unwrappedDexPrice - realExtPrice) / realExtPrice) * 100).toFixed(2)
+        );
         realQuotesCount++;
       }
-    }
 
-    // 推荐资金：按 20% 自我稀释上限（cap = depth8pct * 0.25）给出舒适上限，最低 $500，上限 $15,000
-    const recMaxUsd =
-      depth8pctUsd > 0
-        ? Math.max(500, Math.min(15000, Math.round((depth8pctUsd * 0.25) / 100) * 100))
-        : 1000;
-    const recMinUsd = Math.min(recMaxUsd, depth8pctUsd < 10000 ? 500 : 1000);
+      // 计算底层涨跌幅 & 配对级 ADR（股-指配对用两腿比价波动，纯币综合近 24h 与 7d 振幅）
+      let underlyingChgPct: number | null = bq?.chgPct ?? null;
+      let pair24hAmpPct: number | null = null;
+      let pairAdrPct: number | null = null;
+      let underlyingMaxAmp5dPct: number | null = null;
 
-    return {
-      ...m,
-      okxUrl: `${OKX_PRODUCT_URL_BASE}/${m.detailPath}`,
-      currentTick: r.currentTick,
-      sqrtPriceX96: r.sqrtPriceX96.toString(),
-      price0In1: r.price0In1,
-      price0Usd: p0,
-      price1Usd: p1,
-      displayInverted,
-      displayPrice,
-      wrapMultiplier: Number(wrapMultiplier.toFixed(6)),
-      unwrappedDexPrice,
-      displayBaseSymbol,
-      displayQuoteSymbol,
-      realStockTicker,
-      realMarket,
-      realRegularPrice,
-      realExtPrice,
-      realExtSession,
-      realExtTime,
-      spreadVsRegularPct,
-      spreadVsExtPct,
-      protocolFeeShare,
-      bal0: r.bal0,
-      bal1: r.bal1,
-      onchainTvlUsd: Math.round(onchainTvlUsd),
-      okxTvlUsd: Math.round(tvl),
-      okxBaseApyPct: Number(baseApyPct.toFixed(2)),
-      okxBonusApyPct: Number(bonusApyPct.toFixed(2)),
-      okxTotalApyPct: Number(totalApyPct.toFixed(2)),
-      activeLiquidity: r.liq.toString(),
-      effConc: Number(r.effConc.toFixed(2)),
-      depth8pctUsd: Math.round(depth8pctUsd),
-      poolDailyLpFeeUsd: Number(poolDailyLpFeeUsd.toFixed(2)),
-      recMinUsd,
-      recMaxUsd,
+      const isQuoteStable = qq && !qq.ticker;
+      if (bq && isQuoteStable) {
+        if (bq.cryptoKey) {
+          pair24hAmpPct = crypto1h[bq.cryptoKey]?.amp24hPct ?? null;
+          const adr7 = cryptoAdr[bq.cryptoKey] ?? null;
+          if (pair24hAmpPct !== null && adr7 !== null) {
+            pairAdrPct = Number((0.45 * pair24hAmpPct + 0.55 * adr7).toFixed(2));
+          } else {
+            pairAdrPct = adr7 ?? pair24hAmpPct;
+          }
+        } else if (bq.yfTicker && yfHist[bq.yfTicker]) {
+          pairAdrPct = yfHist[bq.yfTicker].adr5dPct;
+          underlyingMaxAmp5dPct = yfHist[bq.yfTicker].maxAmp5dPct;
+        }
+      } else if (bq && qq) {
+        const aHist = bq.yfTicker ? yfHist[bq.yfTicker] : undefined;
+        const bHist = qq.yfTicker ? yfHist[qq.yfTicker] : undefined;
+        if (aHist && bHist) {
+          const ratioStats = computePairRatioAdr(aHist, bHist);
+          pairAdrPct = ratioStats.ratioAdrPct;
+          underlyingMaxAmp5dPct = ratioStats.ratioMax5dPct;
+        } else {
+          const adrA =
+            (bq.yfTicker ? yfHist[bq.yfTicker]?.adr5dPct : null) ??
+            (bq.cryptoKey ? cryptoAdr[bq.cryptoKey] : null) ??
+            0;
+          const adrB =
+            (qq.yfTicker ? yfHist[qq.yfTicker]?.adr5dPct : null) ??
+            (qq.cryptoKey ? cryptoAdr[qq.cryptoKey] : null) ??
+            0;
+          if (adrA > 0 && adrB > 0) {
+            pairAdrPct = Number(
+              Math.sqrt(Math.max(1, adrA * adrA + adrB * adrB - 0.9 * adrA * adrB)).toFixed(2)
+            );
+            underlyingMaxAmp5dPct = bq.yfTicker ? yfHist[bq.yfTicker]?.maxAmp5dPct ?? null : null;
+          }
+        }
+        if (bq.chgPct !== null && qq.chgPct !== null) {
+          underlyingChgPct = Number((bq.chgPct - qq.chgPct).toFixed(2));
+        }
+      }
+
+      // 确定池子对应的主交易时段（两腿只要有一腿是美/港/欧股，就取对应股票时段）
+      const marketKey: "US" | "HK" | "EU" | "CRYPTO" =
+        realMarket === "HK"
+          ? "HK"
+          : realMarket === "EU"
+            ? "EU"
+            : realMarket === "US" || realMarket === "ETF"
+              ? "US"
+              : "CRYPTO";
+      const sessionInfo = marketSessions[marketKey];
+
+      // 8.33% 区间安全倍数 & 年化 Milionis LVR IL 磨损估算（股市按 252 交易日、币圈按 365 天，含震荡回归系数 0.65）
+      const rangeSafetyRatio =
+        pairAdrPct && pairAdrPct > 0 ? Number((8.33 / pairAdrPct).toFixed(2)) : null;
+      const tradingDaysPerYear = marketKey === "CRYPTO" ? 365 : 252;
+      const estLvrDragAprPct =
+        pairAdrPct && pairAdrPct > 0
+          ? Number(
+              Math.min(
+                350,
+                (Math.pow(pairAdrPct / 166.5, 2) / 8) *
+                  CONC_8PCT *
+                  tradingDaysPerYear *
+                  0.65 *
+                  100
+              ).toFixed(1)
+            )
+          : null;
+
+      // 构建动态风控与机会标签
+      const riskFlags: PoolRiskFlag[] = [];
+      let futuresGapDanger = false;
+
+      if (m.name === "PAXGy-SLVx" && Math.abs(siChg - gcChg) >= 0.7) {
+        futuresGapDanger = true;
+        riskFlags.push({
+          level: "danger",
+          text: `白银/黄金期货背离 ${siChg >= 0 ? "+" : ""}${siChg.toFixed(1)}% vs ${gcChg >= 0 ? "+" : ""}${gcChg.toFixed(1)}%`,
+        });
+      }
+      if (isVolumeInflated7d) {
+        riskFlags.push({ level: "danger", text: "7d虚高/24h已缩量" });
+      } else if (vol24hUsd !== null && vol24hUsd < 500 && m.tag === "RWA") {
+        riskFlags.push({ level: "warn", text: "24h极低成交" });
+      }
+      if (spreadVsExtPct !== null) {
+        if (spreadVsExtPct >= 1.5) {
+          riskFlags.push({ level: "danger", text: `链上溢价 +${spreadVsExtPct.toFixed(1)}%` });
+        } else if (spreadVsExtPct <= -1.5) {
+          riskFlags.push({ level: "warn", text: `链上折价 ${spreadVsExtPct.toFixed(1)}%` });
+        }
+      }
+      if (sessionInfo.state === "CLOSED_SAFE" && marketKey !== "CRYPTO") {
+        if (spreadVsExtPct === null || Math.abs(spreadVsExtPct) < 0.8) {
+          riskFlags.push({ level: "ok", text: sessionInfo.label });
+        }
+      } else if (sessionInfo.state === "PRE_OPEN_RISK") {
+        if (marketKey === "US" && Math.abs(nqChg) >= 0.8) {
+          riskFlags.push({
+            level: "warn",
+            text: `盘前+纳指期货${nqChg >= 0 ? "+" : ""}${nqChg.toFixed(1)}%`,
+          });
+        } else {
+          riskFlags.push({ level: "warn", text: sessionInfo.label });
+        }
+      }
+      if (pairAdrPct !== null && pairAdrPct >= 6.5) {
+        riskFlags.push({ level: "warn", text: `高波动 ADR ${pairAdrPct.toFixed(1)}%` });
+      } else if (pairAdrPct !== null && pairAdrPct <= 3.0) {
+        riskFlags.push({ level: "ok", text: `低波 ADR ${pairAdrPct.toFixed(1)}%` });
+      }
+      if (depth8pctUsd < 5000) {
+        riskFlags.push({ level: "warn", text: "超浅池(仅小仓)" });
+      }
+      if (r.effConc > 100) {
+        riskFlags.push({ level: "danger", text: `极度内卷 ${Math.round(r.effConc)}x` });
+      }
+
+      // 推荐资金：按 20% 自我稀释上限测算
+      const recMaxUsd =
+        depth8pctUsd > 0
+          ? Math.max(500, Math.min(15000, Math.round((depth8pctUsd * 0.25) / 100) * 100))
+          : 1000;
+      const recMinUsd = Math.min(recMaxUsd, depth8pctUsd < 10000 ? 500 : 1000);
+
+      // 综合实战评分 (0~100)：按参考仓位 $4,000（或池子舒适上限）测算真实净收益 + 波动安全 + 折溢价 + 容量
+      const refCap = Math.min(5000, Math.max(2000, recMaxUsd));
+      const refShare = depth8pctUsd > 0 ? refCap / (depth8pctUsd + refCap) : 0;
+      const effDailyLp = realDailyLpFeeUsd !== null ? realDailyLpFeeUsd : poolDailyLpFeeUsd;
+      const refLpApr = refCap > 0 ? ((effDailyLp * refShare * 365) / refCap) * 100 : 0;
+      const refOkxUncapped = refCap > 0 ? ((m.okxDailyUsd * refShare * 365) / refCap) * 100 : 0;
+      const refOkxCapped = Math.min(100, refOkxUncapped);
+      const refGrossApr = refLpApr + refOkxCapped;
+      const biasIlFactor = m.majorSide !== "none" && m.recommendedBiasPct >= 88 ? 0.5 : 1.0;
+      const estIlDrag = (estLvrDragAprPct ?? 50) * biasIlFactor;
+      const refNetApr = refGrossApr - estIlDrag;
+
+      let score = 0;
+      // 1) 真实净 APR 分 (0~45)
+      score += Math.max(0, Math.min(45, (refNetApr + 30) * 0.28));
+      // 2) 波动安全分 (0~22)
+      if (rangeSafetyRatio !== null) {
+        score += Math.max(0, Math.min(22, (rangeSafetyRatio - 0.8) * 9.5));
+      } else {
+        score += 11;
+      }
+      // 3) 折溢价贴合 + 交易时段分 (0~15)
+      const absSpread = spreadVsExtPct !== null ? Math.abs(spreadVsExtPct) : 0.3;
+      score += Math.max(0, 10 - absSpread * 5);
+      if (sessionInfo.state === "CLOSED_SAFE" && marketKey !== "CRYPTO" && absSpread < 0.8) {
+        score += 5;
+      } else if (marketKey === "CRYPTO") {
+        score += 3;
+      }
+      // 4) OKX 封顶安全垫 & 可容纳深度分 (0~18)
+      score += Math.min(10, (refOkxUncapped / 120) * 10);
+      score += Math.max(0, Math.min(8, (Math.log10(Math.max(1000, depth8pctUsd)) - 3.3) * 4));
+
+      // 硬扣分项
+      if (depth8pctUsd < 2000) score -= 22;
+      else if (depth8pctUsd < 6000) score -= 12;
+      if (isVolumeInflated7d) score -= 22;
+      if (vol24hUsd !== null && vol24hUsd === 0) score -= 22;
+      if (absSpread >= 2.0) score -= 18;
+      if (futuresGapDanger) score -= 20;
+      if (r.effConc > 100) score -= 35;
+
+      const liveScore = Math.max(0, Math.min(100, Math.round(score)));
+      const liveVerdict: PoolVerdict =
+        liveScore >= 72
+          ? "强烈推荐"
+          : liveScore >= 56
+            ? "适合参与"
+            : liveScore >= 40
+              ? "观望择机"
+              : "建议避开";
+
+      return {
+        ...m,
+        okxUrl: `${OKX_PRODUCT_URL_BASE}/${m.detailPath}`,
+        currentTick: r.currentTick,
+        sqrtPriceX96: r.sqrtPriceX96.toString(),
+        price0In1: r.price0In1,
+        price0Usd: p0,
+        price1Usd: p1,
+        displayInverted,
+        displayPrice,
+        wrapMultiplier: Number(wrapMultiplier.toFixed(6)),
+        unwrappedDexPrice,
+        displayBaseSymbol,
+        displayQuoteSymbol,
+        realStockTicker,
+        realMarket,
+        realRegularPrice,
+        realExtPrice,
+        realExtSession,
+        realExtTime,
+        spreadVsRegularPct,
+        spreadVsExtPct,
+        protocolFeeShare,
+        bal0: r.bal0,
+        bal1: r.bal1,
+        onchainTvlUsd: Math.round(onchainTvlUsd),
+        okxTvlUsd: Math.round(tvl),
+        okxBaseApyPct: Number(baseApyPct.toFixed(2)),
+        okxBonusApyPct: Number(bonusApyPct.toFixed(2)),
+        okxTotalApyPct: Number(totalApyPct.toFixed(2)),
+        activeLiquidity: r.liq.toString(),
+        effConc: Number(r.effConc.toFixed(2)),
+        depth8pctUsd: Math.round(depth8pctUsd),
+        poolDailyLpFeeUsd: Number(poolDailyLpFeeUsd.toFixed(2)),
+        vol24hUsd: vol24hUsd !== null ? Math.round(vol24hUsd) : null,
+        vol6hUsd: vol6hUsd !== null ? Math.round(vol6hUsd) : null,
+        poolChg24hPct,
+        poolChg6hPct,
+        realDailyLpFeeUsd,
+        isVolumeInflated7d,
+        underlyingChgPct,
+        pair24hAmpPct,
+        pairAdrPct,
+        underlyingMaxAmp5dPct,
+        rangeSafetyRatio,
+        estLvrDragAprPct,
+        marketSessionState: sessionInfo.state,
+        marketSessionLabel: sessionInfo.label,
+        riskFlags,
+        liveScore,
+        liveVerdict,
+        recMinUsd,
+        recMaxUsd,
+        updatedAt,
+      };
+    });
+
+    const snapshot: OkxPoolsSnapshotResponse = {
       updatedAt,
+      phase6EndMs: OKX_PHASE6_END_MS,
+      totalPools: pools.length,
+      okxSynced: okxRemote.ok,
+      geckoSynced: Object.keys(geckoMap).length > 0,
+      realQuotesCount,
+      majorPricesUsd: majorSpot,
+      tokenPricesUsd,
+      macroPulse,
+      marketSessions,
+      pools,
     };
-  });
+    cache.snapshot = snapshot;
+    cache.fetchedAt = Date.now();
+    return snapshot;
+  })();
 
-  const snapshot: OkxPoolsSnapshotResponse = {
-    updatedAt,
-    phase6EndMs: OKX_PHASE6_END_MS,
-    totalPools: pools.length,
-    okxSynced: okxRemote.ok,
-    realQuotesCount,
-    majorPricesUsd: majorSpot,
-    tokenPricesUsd,
-    pools,
-  };
-  cache.snapshot = snapshot;
-  cache.fetchedAt = now;
-  return snapshot;
+  cache.inflight = run;
+  try {
+    return await run;
+  } finally {
+    if (cache.inflight === run) cache.inflight = null;
+  }
 }
 
 // ==================== 多仓真实总收益台账引擎 ====================
