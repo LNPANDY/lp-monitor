@@ -313,6 +313,22 @@ function migrate(db: DB) {
       created_at     TEXT    NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_okx_ledger_wallet ON okx_xlayer_ledger_entries(wallet_address, occurred_at DESC);
+
+    -- OKX X-Liquidity 单池奖励定时探测快照（每 10 分钟后台探测，记录每次增量，供 24h 逐小时 & 每日统计）
+    CREATE TABLE IF NOT EXISTS okx_reward_snapshots (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      wallet        TEXT    NOT NULL,
+      investment_id INTEGER NOT NULL,
+      pool_name     TEXT    NOT NULL DEFAULT '',
+      pool_address  TEXT    NOT NULL DEFAULT '',
+      unclaimed_usd REAL    NOT NULL DEFAULT 0,
+      claimed_usd   REAL    NOT NULL DEFAULT 0,
+      total_usd     REAL    NOT NULL DEFAULT 0,
+      delta_usd     REAL    NOT NULL DEFAULT 0,
+      tokens_json   TEXT    NOT NULL DEFAULT '[]',
+      sampled_at    INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_okx_rew_snap_key_ts ON okx_reward_snapshots(wallet, investment_id, sampled_at DESC);
   `);
 
   // 兼容已有数据库：新增列用 ADD COLUMN（忽略已存在的错误）

@@ -20,6 +20,10 @@ import {
 import { useBinanceRealtime, type UseBinanceRealtimeReturn } from "@/lib/cex/use-binance-ws";
 import { ZIA_FEATURES_ENABLED } from "@/lib/config/features";
 import type { PositionFeeMetrics } from "@/lib/monitor/position-fees";
+import {
+  OkxRewardHistoryModal,
+  type OkxRewardHistoryTarget,
+} from "@/components/okx-reward-history-modal";
 
 /** 推送冷却可选值（分钟） */
 const COOLDOWN_OPTIONS = [0, 2, 5, 10, 20, 30, 60];
@@ -469,6 +473,7 @@ export default function DashboardPage() {
   const [showSleepBar, setShowSleepBar] = useState(true);
   const [showPortfolio, setShowPortfolio] = useState(false);
   const [showSecurityDrawer, setShowSecurityDrawer] = useState(false);
+  const [okxHistoryTarget, setOkxHistoryTarget] = useState<OkxRewardHistoryTarget | null>(null);
   const [secActionBusy, setSecActionBusy] = useState(false);
   const [showMerklDrawer, setShowMerklDrawer] = useState(false);
   const [merklBusy, setMerklBusy] = useState(false);
@@ -1237,6 +1242,7 @@ export default function DashboardPage() {
                     onResetFeeSince={resetFeeSince}
                     onSyncPnl={syncPositionPnl}
                     onSaveCostBasis={savePositionCostBasis}
+                    onOpenOkxHistory={setOkxHistoryTarget}
                     binanceRt={binanceRt}
                     highlight
                     onFlipped={reloadPos}
@@ -1270,6 +1276,7 @@ export default function DashboardPage() {
                     onResetFeeSince={resetFeeSince}
                     onSyncPnl={syncPositionPnl}
                     onSaveCostBasis={savePositionCostBasis}
+                    onOpenOkxHistory={setOkxHistoryTarget}
                     binanceRt={binanceRt}
                     onFlipped={reloadPos}
                     onReopenPool={handleReopenPool}
@@ -1317,6 +1324,13 @@ export default function DashboardPage() {
       <div className="text-center text-xs text-ink-muted">
         LP Monitor v{process.env.NEXT_PUBLIC_VERSION || "0.19.8"}
       </div>
+
+      {/* OKX 活动奖励逐小时/每日统计弹窗 */}
+      <OkxRewardHistoryModal
+        target={okxHistoryTarget}
+        onClose={() => setOkxHistoryTarget(null)}
+        onProbed={() => reloadPositionFees()}
+      />
     </div>
   );
 }
@@ -2368,6 +2382,7 @@ function PositionCard({
   onResetFeeSince,
   onSyncPnl,
   onSaveCostBasis,
+  onOpenOkxHistory,
   binanceRt,
   highlight,
   closed,
@@ -2392,6 +2407,7 @@ function PositionCard({
     okxPoolClaimedUsd?: number;
     okxBonusManualUsd?: number;
   }) => Promise<void> | void;
+  onOpenOkxHistory?: (target: OkxRewardHistoryTarget) => void;
   binanceRt?: UseBinanceRealtimeReturn;
   highlight?: boolean;
   closed?: boolean;
@@ -3170,51 +3186,65 @@ function PositionCard({
                 {isXLayerPos && (
                   <div className="flex flex-wrap items-center justify-between gap-1 text-ink-soft">
                     <span className="font-sans flex items-center gap-1 flex-wrap">
-                      <span>🎁 OKX 活动奖励</span>
-                      {feeMetrics.okxBonusSource === "okx_v6_pool" ? (
-                        <>
-                          <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1 text-[9px] text-amber-200">
+                      {feeMetrics.okxBonusSource === "okx_v6_pool" && feeMetrics.okxInvestmentId ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenOkxHistory?.({
+                              walletAddress: p.wallet_address,
+                              investmentId: feeMetrics.okxInvestmentId as number,
+                              poolName: feeMetrics.okxPoolName || pair,
+                            })
+                          }
+                          title="点击查看最近 24 小时逐小时与自统计以来每日 OKX 奖励明细"
+                          className="group inline-flex items-center gap-1 flex-wrap rounded-md px-1 -mx-1 py-0.5 text-left transition hover:bg-amber-500/15 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/60"
+                        >
+                          <span className="group-hover:text-amber-200 transition">🎁 OKX 活动奖励</span>
+                          <span className="rounded border border-amber-400/35 bg-amber-500/15 px-1 text-[9px] text-amber-200 group-hover:border-amber-300/60">
                             OKX单池实时
                           </span>
-                          {feeMetrics.okxInvestmentId ? (
-                            <span
-                              className="rounded border border-white/10 bg-white/[0.04] px-1 font-mono text-[9px] text-ink-muted"
-                              title={`OKX 池子：${feeMetrics.okxPoolName || ""} (investmentId: ${feeMetrics.okxInvestmentId})`}
-                            >
-                              id:{feeMetrics.okxInvestmentId}
-                            </span>
-                          ) : null}
-                        </>
-                      ) : feeMetrics.okxApiError ? (
-                        <a
-                          href="/config?tab=okx"
-                          title={feeMetrics.okxApiError}
-                          className="rounded border border-rose-400/35 bg-rose-500/15 px-1 text-[9px] text-rose-200 hover:bg-rose-500/25"
-                        >
-                          OKX API 异常
-                        </a>
-                      ) : !feeMetrics.okxApiConfigured ? (
+                          <span className="rounded border border-white/10 bg-white/[0.04] px-1 font-mono text-[9px] text-ink-muted group-hover:text-ink">
+                            id:{feeMetrics.okxInvestmentId}
+                          </span>
+                          <span className="rounded border border-cyan-400/30 bg-cyan-500/10 px-1 text-[9px] text-cyan-200 group-hover:bg-cyan-500/20">
+                            📊 统计
+                          </span>
+                        </button>
+                      ) : (
                         <>
-                          {feeMetrics.okxBonusSource === "manual" && (
+                          <span>🎁 OKX 活动奖励</span>
+                          {feeMetrics.okxApiError ? (
+                            <a
+                              href="/config?tab=okx"
+                              title={feeMetrics.okxApiError}
+                              className="rounded border border-rose-400/35 bg-rose-500/15 px-1 text-[9px] text-rose-200 hover:bg-rose-500/25"
+                            >
+                              OKX API 异常
+                            </a>
+                          ) : !feeMetrics.okxApiConfigured ? (
+                            <>
+                              {feeMetrics.okxBonusSource === "manual" && (
+                                <span className="rounded border border-white/15 bg-white/5 px-1 text-[9px] text-slate-300">
+                                  手动
+                                </span>
+                              )}
+                              <a
+                                href="/config?tab=okx"
+                                className="rounded border border-amber-400/30 bg-amber-500/10 px-1 text-[9px] text-amber-200 hover:bg-amber-500/20"
+                              >
+                                去配置 OKX API
+                              </a>
+                            </>
+                          ) : feeMetrics.okxBonusSource === "manual" ? (
                             <span className="rounded border border-white/15 bg-white/5 px-1 text-[9px] text-slate-300">
                               手动
                             </span>
+                          ) : (
+                            <span className="rounded border border-white/10 bg-white/[0.04] px-1 text-[9px] text-ink-muted">
+                              暂无池奖励
+                            </span>
                           )}
-                          <a
-                            href="/config?tab=okx"
-                            className="rounded border border-amber-400/30 bg-amber-500/10 px-1 text-[9px] text-amber-200 hover:bg-amber-500/20"
-                          >
-                            去配置 OKX API
-                          </a>
                         </>
-                      ) : feeMetrics.okxBonusSource === "manual" ? (
-                        <span className="rounded border border-white/15 bg-white/5 px-1 text-[9px] text-slate-300">
-                          手动
-                        </span>
-                      ) : (
-                        <span className="rounded border border-white/10 bg-white/[0.04] px-1 text-[9px] text-ink-muted">
-                          暂无池奖励
-                        </span>
                       )}
                     </span>
                     <span className="text-right">

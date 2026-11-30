@@ -34,6 +34,7 @@ import {
   getLastZiaIncentiveSummary,
   type ZiaIncentiveWatcherSummary,
 } from "./zia-incentive-watcher";
+import { probeAllXLayerOkxRewards } from "../okx/xliquidity-rewards";
 import { ZIA_FEATURES_ENABLED } from "../config/features";
 import { getScanCron } from "../db/settings";
 import { getSetting, setSetting } from "../db/settings";
@@ -292,6 +293,18 @@ async function runCombinedScanWrapper(opts?: { forceFullInventory?: boolean }) {
       } catch (e) {
         console.error("[scheduler-enhanced] merkl rewards scan failed:", e);
       }
+    }
+
+    // ===== Step 2.6: X Layer OKX Boost 单池奖励后台定时探测（内置每 10 分钟节流，写入 SQLite 时序表）=====
+    try {
+      const okxProbe = await probeAllXLayerOkxRewards();
+      if (!okxProbe.skipped) {
+        console.log(
+          `[scheduler-enhanced] okx xlayer rewards probe: wallets=${okxProbe.walletsChecked} pools=${okxProbe.poolsRecorded}${okxProbe.error ? ` err=${okxProbe.error}` : ""}`
+        );
+      }
+    } catch (e) {
+      console.error("[scheduler-enhanced] okx xlayer rewards probe failed:", e);
     }
   } catch (e: any) {
     combinedError = e?.message ?? String(e);

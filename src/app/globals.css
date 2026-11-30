@@ -172,3 +172,14 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   @apply bg-white/30;
 }
+
+/* ============ 原生 Modal Dialog 滚动隔离与遮罩 ============ */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  background: rgba(2, 6, 16, 0.72);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

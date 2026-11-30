@@ -11,6 +11,7 @@
  *   3. 精准提取每个池子独立的 rewardDefiTokenInfo（OKX 奖励金），并按 (wallet, investmentId) 自动跟踪 Claim 回落以累加已领奖励
  */
 import crypto from "crypto";
+import { getDb } from "../db";
 import { getSetting, setSetting } from "../db/settings";
 import { OKX_XLAYER_POOLS } from "./xlayer-catalog";
 
@@ -167,10 +168,23 @@ export function setManualPoolClaimedOkxBonus(
 ): void {
   const w = walletAddress.trim().toLowerCase();
   const prev = loadPoolClaimState(w, investmentId);
+  const nextClaimed = Math.max(0, Number(claimedUsd) || 0);
   savePoolClaimState(w, investmentId, {
     lastUnclaimedUsd: prev.lastUnclaimedUsd,
-    claimedUsd: Math.max(0, Number(claimedUsd) || 0),
+    claimedUsd: nextClaimed,
     updatedAt: new Date().toISOString(),
+  });
+  // 记录一条 delta=0 的基线校准快照，防止手动补录历史已领金额被误算作当前小时新增奖励
+  recordOkxPoolRewardSnapshot({
+    wallet: w,
+    investmentId,
+    poolName: "",
+    poolAddress: "",
+    unclaimedUsd: prev.lastUnclaimedUsd,
+    claimedUsd: nextClaimed,
+    totalUsd: prev.lastUnclaimedUsd + nextClaimed,
+    tokens: [],
+    isManualAdjust: true,
   });
   invalidateOkxV6RewardsCache();
 }
@@ -464,7 +478,7 @@ export async function fetchOkxV6XLayerPoolRewards(
             lpPlatforms[0]?.platformName ||
             "Uniswap V3";
 
-          pools.push({
+          const poolItem: OkxPoolRewardItem = {
             investmentId,
             investmentName: String(item?.investmentName || ""),
             platformName: platName,
@@ -476,7 +490,22 @@ export async function fetchOkxV6XLayerPoolRewards(
             claimedUsd,
             totalUsd: claimedUsd + unclaimedUsd,
             tokens,
-          });
+          };
+          pools.push(poolItem);
+
+          if (investmentId > 0) {
+            recordOkxPoolRewardSnapshot({
+              wallet: walletLower,
+              investmentId,
+              poolName: poolItem.investmentName,
+              poolAddress,
+              unclaimedUsd,
+              claimedUsd,
+              totalUsd: poolItem.totalUsd,
+              tokens,
+              sampledAtMs: now,
+            });
+          }
         }
       }
     }
@@ -492,4 +521,401 @@ export async function fetchOkxV6XLayerPoolRewards(
 
   cacheMap[walletLower] = { fetchedAt: now, result };
   return result;
+}
+
+// ==================== 单池奖励定时探测与 24h 逐小时 / 每日统计引擎 ====================
+
+export const OKX_REWARD_PROBE_INTERVAL_MS = 10 * 60_000; // 后台每 10 分钟探测一次
+const OKX_HEARTBEAT_INTERVAL_MS = 60 * 60_000; // 无增量时每小时写 1 条心跳快照，控制表体积
+const GLOBAL_PROBE_TS_KEY = "__lpMonitorOkxLastAutoProbeMs__";
+
+export function getLastOkxAutoProbeMs(): number {
+  const g = globalThis as any;
+  return Number(g[GLOBAL_PROBE_TS_KEY]) || 0;
+}
+
+function setLastOkxAutoProbeMs(ms: number): void {
+  const g = globalThis as any;
+  g[GLOBAL_PROBE_TS_KEY] = ms;
+}
+
+interface SnapshotRow {
+  id: number;
+  wallet: string;
+  investment_id: number;
+  pool_name: string;
+  pool_address: string;
+  unclaimed_usd: number;
+  claimed_usd: number;
+  total_usd: number;
+  delta_usd: number;
+  tokens_json: string;
+  sampled_at: number;
+}
+
+/**
+ * 写入单池 OKX 奖励快照（智能去噪）：
+ *  - 首次探测：落初始基线（delta_usd = 0），历史已累积奖励不计入本小时增量；
+ *  - 检测到新结算（totalUsd 增量 >= $0.0005）：立即落一条增量记录；
+ *  - 手动补录已领（isManualAdjust=true）：落 delta_usd = 0 校准基线，防止虚增；
+ *  - 数值未变化时：每小时最多写 1 条心跳记录，区分「已监测但本小时 $0」与「尚未开始监测」。
+ */
+export function recordOkxPoolRewardSnapshot(input: {
+  wallet: string;
+  investmentId: number;
+  poolName: string;
+  poolAddress: string;
+  unclaimedUsd: number;
+  claimedUsd: number;
+  totalUsd: number;
+  tokens: OkxPoolRewardToken[];
+  sampledAtMs?: number;
+  isManualAdjust?: boolean;
+}): { inserted: boolean; deltaUsd: number } {
+  const walletLower = (input.wallet || "").trim().toLowerCase();
+  const invId = Number(input.investmentId) || 0;
+  if (!/^0x[0-9a-f]{40}$/.test(walletLower) || invId <= 0) {
+    return { inserted: false, deltaUsd: 0 };
+  }
+
+  const now = input.sampledAtMs ?? Date.now();
+  const unclaimed = Math.max(0, Number(input.unclaimedUsd) || 0);
+  const claimed = Math.max(0, Number(input.claimedUsd) || 0);
+  const total = Math.max(0, Number(input.totalUsd) || unclaimed + claimed);
+
+  try {
+    const db = getDb();
+    const prev = db
+      .prepare(
+        `SELECT id, pool_name, pool_address, unclaimed_usd, claimed_usd, total_usd, delta_usd, sampled_at
+         FROM okx_reward_snapshots
+         WHERE wallet = ? AND investment_id = ?
+         ORDER BY sampled_at DESC, id DESC
+         LIMIT 1`
+      )
+      .get(walletLower, invId) as SnapshotRow | undefined;
+
+    const poolName = input.poolName || prev?.pool_name || "";
+    const poolAddr = input.poolAddress || prev?.pool_address || "";
+    const tokensJson = JSON.stringify(input.tokens || []);
+
+    const insertStmt = db.prepare(
+      `INSERT INTO okx_reward_snapshots
+        (wallet, investment_id, pool_name, pool_address, unclaimed_usd, claimed_usd, total_usd, delta_usd, tokens_json, sampled_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    if (!prev || input.isManualAdjust) {
+      insertStmt.run(walletLower, invId, poolName, poolAddr, unclaimed, claimed, total, 0, tokensJson, now);
+      return { inserted: true, deltaUsd: 0 };
+    }
+
+    const rawDelta = total - prev.total_usd;
+    if (rawDelta >= 0.0005) {
+      const deltaUsd = Number(rawDelta.toFixed(6));
+      insertStmt.run(walletLower, invId, poolName, poolAddr, unclaimed, claimed, total, deltaUsd, tokensJson, now);
+      return { inserted: true, deltaUsd };
+    }
+
+    // 数值未增加（或 Claim 后总量保持不变）：若发生 Claim 变化或距上次快照满 1 小时则写心跳
+    const unclaimedChanged = Math.abs(unclaimed - prev.unclaimed_usd) >= 0.01;
+    const heartbeatDue = now - prev.sampled_at >= OKX_HEARTBEAT_INTERVAL_MS;
+    if (unclaimedChanged || heartbeatDue) {
+      insertStmt.run(walletLower, invId, poolName, poolAddr, unclaimed, claimed, Math.max(total, prev.total_usd), 0, tokensJson, now);
+      return { inserted: true, deltaUsd: 0 };
+    }
+
+    return { inserted: false, deltaUsd: 0 };
+  } catch (e) {
+    console.error("[okx-rewards] record snapshot failed:", e);
+    return { inserted: false, deltaUsd: 0 };
+  }
+}
+
+export interface OkxRewardProbeSummary {
+  skipped: boolean;
+  walletsChecked: number;
+  poolsRecorded: number;
+  error?: string;
+}
+
+/**
+ * 后台每 10 分钟探测一次所有启用的 X Layer 钱包的 OKX 单池奖励并自动落盘快照。
+ * 由 enhanced-scheduler 定时驱动，即使未打开前端页面也能 7×24 完整记录每小时结算数据。
+ */
+export async function probeAllXLayerOkxRewards(opts?: {
+  force?: boolean;
+  minIntervalMs?: number;
+}): Promise<OkxRewardProbeSummary> {
+  const creds = getOkxWeb3Credentials();
+  if (!creds.configured) {
+    return { skipped: true, walletsChecked: 0, poolsRecorded: 0 };
+  }
+
+  const now = Date.now();
+  const minInterval = opts?.minIntervalMs ?? OKX_REWARD_PROBE_INTERVAL_MS;
+  const last = getLastOkxAutoProbeMs();
+  if (!opts?.force && last > 0 && now - last < minInterval) {
+    return { skipped: true, walletsChecked: 0, poolsRecorded: 0 };
+  }
+
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT LOWER(w.address) AS address
+       FROM wallets w
+       JOIN chains c ON c.id = w.chain_id_ref
+       WHERE c.chain_id = 196 AND w.enabled = 1`
+    )
+    .all() as { address: string }[];
+  const wallets = rows.map((r) => r.address).filter((a) => /^0x[0-9a-f]{40}$/.test(a));
+  if (wallets.length === 0) {
+    return { skipped: true, walletsChecked: 0, poolsRecorded: 0 };
+  }
+
+  setLastOkxAutoProbeMs(now);
+  try {
+    const results = await Promise.all(
+      wallets.map((w) => fetchOkxV6XLayerPoolRewards(w, { force: true }))
+    );
+    const poolsRecorded = results.reduce((s, r) => s + r.pools.length, 0);
+    const firstErr = results.find((r) => r.error)?.error;
+    return {
+      skipped: false,
+      walletsChecked: wallets.length,
+      poolsRecorded,
+      error: firstErr,
+    };
+  } catch (e: any) {
+    return {
+      skipped: false,
+      walletsChecked: wallets.length,
+      poolsRecorded: 0,
+      error: e?.message || String(e),
+    };
+  }
+}
+
+export interface OkxHourlyRewardBucket {
+  hourStartMs: number;
+  hourLabel: string;     // "11-30 18:00" (UTC+8)
+  shortHour: string;     // "18:00"
+  earnedUsd: number;
+  endTotalUsd: number | null;
+  settlements: number;
+  hasData: boolean;
+  isCurrentHour: boolean;
+}
+
+export interface OkxDailyRewardBucket {
+  date: string;          // "2026-11-30" (UTC+8)
+  earnedUsd: number;
+  settledHours: number;
+  avgPerSettledHourUsd: number;
+  endTotalUsd: number;
+  isToday: boolean;
+  isFirstDay: boolean;
+}
+
+export interface OkxRewardSettlementEvent {
+  sampledAtMs: number;
+  timeLabel: string;     // "11-30 18:06" (UTC+8)
+  deltaUsd: number;
+  totalUsd: number;
+  unclaimedUsd: number;
+}
+
+export interface OkxPoolRewardHistoryResponse {
+  walletAddress: string;
+  investmentId: number;
+  poolName: string;
+  currentUnclaimedUsd: number;
+  currentClaimedUsd: number;
+  currentTotalUsd: number;
+  baselineTotalUsd: number;
+  trackedEarnedTotalUsd: number;
+  last24hEarnedUsd: number;
+  trackedHours24h: number;
+  avgPerHour24hUsd: number;
+  projectedDailyUsd: number;
+  firstSampledAtMs: number | null;
+  lastSampledAtMs: number | null;
+  lastAutoProbeAtMs: number;
+  probeIntervalMin: number;
+  totalSnapshots: number;
+  hourly24h: OkxHourlyRewardBucket[];
+  dailyHistory: OkxDailyRewardBucket[];
+  recentEvents: OkxRewardSettlementEvent[];
+}
+
+const UTC8_OFFSET_MS = 8 * 3600_000;
+
+function fmtUtc8(ms: number): { date: string; hm: string; mdhm: string; hourStartMs: number } {
+  const d = new Date(ms + UTC8_OFFSET_MS);
+  const y = d.getUTCFullYear();
+  const mo = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const da = String(d.getUTCDate()).padStart(2, "0");
+  const hr = String(d.getUTCHours()).padStart(2, "0");
+  const mn = String(d.getUTCMinutes()).padStart(2, "0");
+  const hourStartMs = Date.UTC(y, d.getUTCMonth(), d.getUTCDate(), d.getUTCHours(), 0, 0) - UTC8_OFFSET_MS;
+  return {
+    date: `${y}-${mo}-${da}`,
+    hm: `${hr}:${mn}`,
+    mdhm: `${mo}-${da} ${hr}:${mn}`,
+    hourStartMs,
+  };
+}
+
+/**
+ * 聚合某钱包在指定 OKX 池子（investmentId）的：
+ *  1. 最近 24 小时逐小时奖励统计（UTC+8 整点分桶）
+ *  2. 自统计以来每天的奖励汇总（UTC+8 自然日分桶）
+ *  3. 最近 15 次实际结算明细事件
+ */
+export function getOkxPoolRewardHistory(
+  walletAddress: string,
+  investmentId: number
+): OkxPoolRewardHistoryResponse {
+  const walletLower = (walletAddress || "").trim().toLowerCase();
+  const invId = Number(investmentId) || 0;
+  const now = Date.now();
+  const nowUtc8 = fmtUtc8(now);
+  const currentHourStartMs = nowUtc8.hourStartMs;
+
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id, wallet, investment_id, pool_name, pool_address,
+              unclaimed_usd, claimed_usd, total_usd, delta_usd, tokens_json, sampled_at
+       FROM okx_reward_snapshots
+       WHERE wallet = ? AND investment_id = ?
+       ORDER BY sampled_at ASC, id ASC`
+    )
+    .all(walletLower, invId) as SnapshotRow[];
+
+  const first = rows[0] ?? null;
+  const last = rows[rows.length - 1] ?? null;
+  const firstMs = first ? first.sampled_at : null;
+  const lastMs = last ? last.sampled_at : null;
+
+  // 1. 构建近 24 小时逐小时分桶（从 currentHourStartMs - 23h 到 currentHourStartMs）
+  const hourly24h: OkxHourlyRewardBucket[] = [];
+  for (let i = 23; i >= 0; i--) {
+    const hStart = currentHourStartMs - i * 3600_000;
+    const hEnd = hStart + 3600_000;
+    const f = fmtUtc8(hStart);
+    const inBucket = rows.filter((r) => r.sampled_at >= hStart && r.sampled_at < hEnd);
+    const earned = inBucket.reduce((s, r) => s + (Number(r.delta_usd) || 0), 0);
+    const settlements = inBucket.filter((r) => (Number(r.delta_usd) || 0) >= 0.0005).length;
+    // 该小时末（或之前最近一次）的累计总额
+    let endTotal: number | null = null;
+    for (let k = rows.length - 1; k >= 0; k--) {
+      if (rows[k].sampled_at < hEnd) {
+        endTotal = rows[k].total_usd;
+        break;
+      }
+    }
+    const hasData = firstMs !== null && hEnd > firstMs;
+    hourly24h.push({
+      hourStartMs: hStart,
+      hourLabel: f.mdhm,
+      shortHour: f.hm,
+      earnedUsd: Number(earned.toFixed(4)),
+      endTotalUsd: endTotal !== null ? Number(endTotal.toFixed(4)) : null,
+      settlements,
+      hasData,
+      isCurrentHour: i === 0,
+    });
+  }
+
+  const last24hEarnedUsd = Number(
+    hourly24h.reduce((s, h) => s + h.earnedUsd, 0).toFixed(4)
+  );
+  // 用实际已覆盖小时数（至少按 1 小时，且首小时未满时按实际已跑小时数折算）
+  const elapsedSinceFirstHours =
+    firstMs !== null ? Math.max(0.25, Math.min(24, (now - firstMs) / 3600_000)) : 0;
+  const trackedHours24h = hourly24h.filter((h) => h.hasData).length;
+  const avgPerHour24hUsd =
+    elapsedSinceFirstHours > 0 ? Number((last24hEarnedUsd / elapsedSinceFirstHours).toFixed(4)) : 0;
+  const projectedDailyUsd = Number((avgPerHour24hUsd * 24).toFixed(2));
+
+  // 2. 按 UTC+8 自然日汇总自统计以来的每日数据
+  const dayMap = new Map<
+    string,
+    { earnedUsd: number; settledHourKeys: Set<number>; endTotalUsd: number }
+  >();
+  for (const r of rows) {
+    const f = fmtUtc8(r.sampled_at);
+    let entry = dayMap.get(f.date);
+    if (!entry) {
+      entry = { earnedUsd: 0, settledHourKeys: new Set<number>(), endTotalUsd: r.total_usd };
+      dayMap.set(f.date, entry);
+    }
+    const d = Number(r.delta_usd) || 0;
+    entry.earnedUsd += d;
+    if (d >= 0.0005) entry.settledHourKeys.add(f.hourStartMs);
+    entry.endTotalUsd = r.total_usd;
+  }
+
+  const firstDateStr = firstMs !== null ? fmtUtc8(firstMs).date : "";
+  const dailyHistory: OkxDailyRewardBucket[] = Array.from(dayMap.entries())
+    .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+    .map(([date, info]) => {
+      const settledHours = info.settledHourKeys.size;
+      const earnedUsd = Number(info.earnedUsd.toFixed(4));
+      return {
+        date,
+        earnedUsd,
+        settledHours,
+        avgPerSettledHourUsd:
+          settledHours > 0 ? Number((earnedUsd / settledHours).toFixed(4)) : 0,
+        endTotalUsd: Number(info.endTotalUsd.toFixed(4)),
+        isToday: date === nowUtc8.date,
+        isFirstDay: date === firstDateStr,
+      };
+    });
+
+  // 3. 最近 15 条真实结算增量事件（精确到分钟，方便核对 OKX 每小时实际发奖时刻）
+  const recentEvents: OkxRewardSettlementEvent[] = rows
+    .filter((r) => (Number(r.delta_usd) || 0) >= 0.0005)
+    .slice(-15)
+    .reverse()
+    .map((r) => ({
+      sampledAtMs: r.sampled_at,
+      timeLabel: fmtUtc8(r.sampled_at).mdhm,
+      deltaUsd: Number((Number(r.delta_usd) || 0).toFixed(4)),
+      totalUsd: Number((Number(r.total_usd) || 0).toFixed(4)),
+      unclaimedUsd: Number((Number(r.unclaimed_usd) || 0).toFixed(4)),
+    }));
+
+  const trackedEarnedTotalUsd = Number(
+    rows.reduce((s, r) => s + (Number(r.delta_usd) || 0), 0).toFixed(4)
+  );
+  const currentTotalUsd = last ? Number(last.total_usd.toFixed(4)) : 0;
+  const baselineTotalUsd = first
+    ? Number(Math.max(0, currentTotalUsd - trackedEarnedTotalUsd).toFixed(4))
+    : 0;
+
+  return {
+    walletAddress: walletLower,
+    investmentId: invId,
+    poolName: last?.pool_name || first?.pool_name || "",
+    currentUnclaimedUsd: last ? Number(last.unclaimed_usd.toFixed(4)) : 0,
+    currentClaimedUsd: last ? Number(last.claimed_usd.toFixed(4)) : 0,
+    currentTotalUsd,
+    baselineTotalUsd,
+    trackedEarnedTotalUsd,
+    last24hEarnedUsd,
+    trackedHours24h,
+    avgPerHour24hUsd,
+    projectedDailyUsd,
+    firstSampledAtMs: firstMs,
+    lastSampledAtMs: lastMs,
+    lastAutoProbeAtMs: getLastOkxAutoProbeMs(),
+    probeIntervalMin: Math.round(OKX_REWARD_PROBE_INTERVAL_MS / 60_000),
+    totalSnapshots: rows.length,
+    hourly24h,
+    dailyHistory,
+    recentEvents,
+  };
 }
