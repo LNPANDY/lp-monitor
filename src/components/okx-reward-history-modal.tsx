@@ -377,7 +377,18 @@ export function OkxRewardHistoryModal({
                               {!h.hasData ? (
                                 <span className="text-ink-muted">未开始统计</span>
                               ) : h.settlements > 0 ? (
-                                <span className="text-emerald-300">已结算 ({h.settlements}次)</span>
+                                h.delayedFromLabel ? (
+                                  <span
+                                    className="text-amber-200"
+                                    title={`OKX 延迟至 ${h.delayedFromLabel} 才发奖，系统已自动归位至本小时`}
+                                  >
+                                    已结算 ({h.delayedFromLabel} 延迟归位)
+                                  </span>
+                                ) : (
+                                  <span className="text-emerald-300">已结算 ({h.settlements}次)</span>
+                                )
+                              ) : h.isCurrentHour ? (
+                                <span className="text-amber-200/80">待本小时结算</span>
                               ) : (
                                 <span className="text-ink-muted">已探测 · 暂无新增</span>
                               )}
@@ -393,15 +404,29 @@ export function OkxRewardHistoryModal({
                 {events.length > 0 && (
                   <div className="rounded-xl border border-white/[0.08] bg-black/20 p-2.5 space-y-1.5">
                     <div className="text-[11px] font-semibold text-ink-soft">
-                      ⚡ 最近探测到的实际结算时刻（精确到 10 分钟探测点）
+                      ⚡ 最近探测到的实际结算时刻（已自动处理 OKX 跨整点延迟归位）
                     </div>
                     <div className="flex flex-wrap gap-1.5 font-mono text-[10.5px]">
                       {events.slice(0, 10).map((ev) => (
                         <span
                           key={ev.sampledAtMs}
-                          className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-emerald-200"
+                          className={`rounded-md border px-2 py-0.5 ${
+                            ev.delayed
+                              ? "border-amber-400/35 bg-amber-500/10 text-amber-200"
+                              : "border-emerald-500/25 bg-emerald-500/10 text-emerald-200"
+                          }`}
+                          title={
+                            ev.delayed && ev.attributedHourLabel
+                              ? `实际探测 ${ev.timeLabel}，因 OKX 延迟发放自动归属至 ${ev.attributedHourLabel}`
+                              : `实际探测 ${ev.timeLabel}`
+                          }
                         >
                           {ev.timeLabel} +{fmtUsd(ev.deltaUsd, 3)}
+                          {ev.delayed && ev.attributedHourLabel && (
+                            <span className="ml-1 font-sans text-[9.5px] text-amber-300/90">
+                              →归{ev.attributedHourLabel.slice(-5)}
+                            </span>
+                          )}
                         </span>
                       ))}
                     </div>

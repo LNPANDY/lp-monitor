@@ -705,6 +705,8 @@ export interface OkxHourlyRewardBucket {
   settlements: number;
   hasData: boolean;
   isCurrentHour: boolean;
+  /** 若该小时奖励因 OKX 延迟发放到下小时才探测到，标注实际探测时刻（如 "01:04"） */
+  delayedFromLabel?: string;
 }
 
 export interface OkxDailyRewardBucket {
@@ -723,6 +725,8 @@ export interface OkxRewardSettlementEvent {
   deltaUsd: number;
   totalUsd: number;
   unclaimedUsd: number;
+  attributedHourLabel?: string;
+  delayed?: boolean;
 }
 
 export interface OkxPoolRewardHistoryResponse {
@@ -750,7 +754,13 @@ export interface OkxPoolRewardHistoryResponse {
 
 const UTC8_OFFSET_MS = 8 * 3600_000;
 
-function fmtUtc8(ms: number): { date: string; hm: string; mdhm: string; hourStartMs: number } {
+function fmtUtc8(ms: number): {
+  date: string;
+  hm: string;
+  mdhm: string;
+  hourStartMs: number;
+  minute: number;
+} {
   const d = new Date(ms + UTC8_OFFSET_MS);
   const y = d.getUTCFullYear();
   const mo = String(d.getUTCMonth() + 1).padStart(2, "0");
@@ -763,13 +773,91 @@ function fmtUtc8(ms: number): { date: string; hm: string; mdhm: string; hourStar
     hm: `${hr}:${mn}`,
     mdhm: `${mo}-${da} ${hr}:${mn}`,
     hourStartMs,
+    minute: d.getUTCMinutes(),
   };
+}
+
+interface AlignedSettlement {
+  row: SnapshotRow;
+  rawHourStartMs: number;
+  attributedHourStartMs: number;
+  delayed: boolean;
+  rawHm: string;
+  rawMdhm: string;
+  attributedHourLabel: string;
+}
+
+/**
+ * 纠偏 OKX 延迟发放导致的跨整点污染（仅在读取聚合层对齐，绝不篡改原始快照）：
+ *  - Rule A：若某笔结算在整点后 0~18 分被探测到（如 01:04），且上一小时（00:00）已开始监测但为空、
+ *            且距上笔结算 >= 50 分钟，则将其归属回上一小时（00:00）并标记 delayed；
+ *  - Rule B：若同一小时内先后落入 2 笔结算（如 01:22 + 01:45）而上一小时（00:00）为空，
+ *            自动把较早那笔归属回上一小时，消除「00:00 挂零 + 01:00 双倍叠加」与跨午夜串日。
+ */
+function alignDelayedSettlements(
+  rows: SnapshotRow[],
+  firstHourStartMs: number | null
+): {
+  events: AlignedSettlement[];
+  byHour: Map<number, AlignedSettlement[]>;
+} {
+  const events: AlignedSettlement[] = [];
+  const byHour = new Map<number, AlignedSettlement[]>();
+
+  for (const row of rows) {
+    const delta = Number(row.delta_usd) || 0;
+    if (delta < 0.0005) continue;
+
+    const rawF = fmtUtc8(row.sampled_at);
+    const rawH = rawF.hourStartMs;
+    const prevH = rawH - 3600_000;
+    const canShiftToPrev =
+      firstHourStartMs !== null && prevH >= firstHourStartMs && !byHour.has(prevH);
+    const prevEv = events[events.length - 1];
+    const gapSincePrevMs = prevEv ? row.sampled_at - prevEv.row.sampled_at : Infinity;
+
+    let attributedH = rawH;
+    let delayed = false;
+
+    if (canShiftToPrev && rawF.minute <= 18 && gapSincePrevMs >= 50 * 60_000) {
+      // Rule A: 跨整点延迟落账（如 01:04 探测到 00:00 批次）
+      attributedH = prevH;
+      delayed = true;
+    } else if (byHour.has(rawH) && canShiftToPrev) {
+      // Rule B: 同小时落入两笔结算，将更早那笔回移到空的上一小时
+      const existingList = byHour.get(rawH)!;
+      const earlier = existingList.shift();
+      if (earlier) {
+        earlier.attributedHourStartMs = prevH;
+        earlier.delayed = true;
+        earlier.attributedHourLabel = fmtUtc8(prevH).mdhm;
+        byHour.set(prevH, [earlier]);
+        if (existingList.length === 0) byHour.delete(rawH);
+      }
+    }
+
+    const ev: AlignedSettlement = {
+      row,
+      rawHourStartMs: rawH,
+      attributedHourStartMs: attributedH,
+      delayed,
+      rawHm: rawF.hm,
+      rawMdhm: rawF.mdhm,
+      attributedHourLabel: fmtUtc8(attributedH).mdhm,
+    };
+    events.push(ev);
+    const list = byHour.get(attributedH) ?? [];
+    list.push(ev);
+    byHour.set(attributedH, list);
+  }
+
+  return { events, byHour };
 }
 
 /**
  * 聚合某钱包在指定 OKX 池子（investmentId）的：
- *  1. 最近 24 小时逐小时奖励统计（UTC+8 整点分桶）
- *  2. 自统计以来每天的奖励汇总（UTC+8 自然日分桶）
+ *  1. 最近 24 小时逐小时奖励统计（UTC+8 整点分桶，含 OKX 延迟发放自动归属防污染）
+ *  2. 自统计以来每天的奖励汇总（UTC+8 自然日分桶，跨午夜延迟同步归位）
  *  3. 最近 15 次实际结算明细事件
  */
 export function getOkxPoolRewardHistory(
@@ -797,6 +885,38 @@ export function getOkxPoolRewardHistory(
   const last = rows[rows.length - 1] ?? null;
   const firstMs = first ? first.sampled_at : null;
   const lastMs = last ? last.sampled_at : null;
+  const firstHourStartMs = firstMs !== null ? fmtUtc8(firstMs).hourStartMs : null;
+
+  const trackedEarnedTotalUsd = Number(
+    rows.reduce((s, r) => s + (Number(r.delta_usd) || 0), 0).toFixed(4)
+  );
+  const currentTotalUsd = last ? Number(last.total_usd.toFixed(4)) : 0;
+  const baselineTotalUsd = first
+    ? Number(Math.max(0, currentTotalUsd - trackedEarnedTotalUsd).toFixed(4))
+    : 0;
+
+  // 延迟发放自动归属对齐（保护逐小时与跨日统计不被 OKX 延迟结算污染）
+  const { events: alignedEvents, byHour } = alignDelayedSettlements(rows, firstHourStartMs);
+
+  // 预计算每个归属小时末的累计总额（baseline + 截至该小时的归属新增累计）
+  const sortedAttributedHours = Array.from(byHour.keys()).sort((a, b) => a - b);
+  const cumTotalByHour = new Map<number, number>();
+  let runningTotal = baselineTotalUsd;
+  for (const h of sortedAttributedHours) {
+    const hEarned = (byHour.get(h) || []).reduce((s, ev) => s + (Number(ev.row.delta_usd) || 0), 0);
+    runningTotal += hEarned;
+    cumTotalByHour.set(h, runningTotal);
+  }
+
+  const getCumulativeTotalAtHourEnd = (hStart: number): number | null => {
+    if (firstMs === null || hStart + 3600_000 <= firstMs) return null;
+    let val = baselineTotalUsd;
+    for (const h of sortedAttributedHours) {
+      if (h <= hStart) val = cumTotalByHour.get(h) ?? val;
+      else break;
+    }
+    return Number(val.toFixed(4));
+  };
 
   // 1. 构建近 24 小时逐小时分桶（从 currentHourStartMs - 23h 到 currentHourStartMs）
   const hourly24h: OkxHourlyRewardBucket[] = [];
@@ -804,27 +924,20 @@ export function getOkxPoolRewardHistory(
     const hStart = currentHourStartMs - i * 3600_000;
     const hEnd = hStart + 3600_000;
     const f = fmtUtc8(hStart);
-    const inBucket = rows.filter((r) => r.sampled_at >= hStart && r.sampled_at < hEnd);
-    const earned = inBucket.reduce((s, r) => s + (Number(r.delta_usd) || 0), 0);
-    const settlements = inBucket.filter((r) => (Number(r.delta_usd) || 0) >= 0.0005).length;
-    // 该小时末（或之前最近一次）的累计总额
-    let endTotal: number | null = null;
-    for (let k = rows.length - 1; k >= 0; k--) {
-      if (rows[k].sampled_at < hEnd) {
-        endTotal = rows[k].total_usd;
-        break;
-      }
-    }
+    const evs = byHour.get(hStart) || [];
+    const earned = evs.reduce((s, ev) => s + (Number(ev.row.delta_usd) || 0), 0);
+    const delayedEv = evs.find((ev) => ev.delayed);
     const hasData = firstMs !== null && hEnd > firstMs;
     hourly24h.push({
       hourStartMs: hStart,
       hourLabel: f.mdhm,
       shortHour: f.hm,
       earnedUsd: Number(earned.toFixed(4)),
-      endTotalUsd: endTotal !== null ? Number(endTotal.toFixed(4)) : null,
-      settlements,
+      endTotalUsd: getCumulativeTotalAtHourEnd(hStart),
+      settlements: evs.length,
       hasData,
       isCurrentHour: i === 0,
+      ...(delayedEv ? { delayedFromLabel: delayedEv.rawHm } : {}),
     });
   }
 
@@ -842,22 +955,41 @@ export function getOkxPoolRewardHistory(
     effectiveHours24h > 0 ? Number((last24hEarnedUsd / effectiveHours24h).toFixed(4)) : 0;
   const projectedDailyUsd = Number((avgPerHour24hUsd * 24).toFixed(2));
 
-  // 2. 按 UTC+8 自然日汇总自统计以来的每日数据
+  // 2. 按归属后的 UTC+8 自然日汇总自统计以来的每日数据（避免 23:00 延迟到 00:04 串日）
   const dayMap = new Map<
     string,
     { earnedUsd: number; settledHourKeys: Set<number>; endTotalUsd: number }
   >();
-  for (const r of rows) {
-    const f = fmtUtc8(r.sampled_at);
-    let entry = dayMap.get(f.date);
-    if (!entry) {
-      entry = { earnedUsd: 0, settledHourKeys: new Set<number>(), endTotalUsd: r.total_usd };
-      dayMap.set(f.date, entry);
+  // 确保首日和今日即使暂无新增也存在记录
+  if (firstMs !== null) {
+    const firstDate = fmtUtc8(firstMs).date;
+    dayMap.set(firstDate, {
+      earnedUsd: 0,
+      settledHourKeys: new Set<number>(),
+      endTotalUsd: baselineTotalUsd,
+    });
+    if (!dayMap.has(nowUtc8.date)) {
+      dayMap.set(nowUtc8.date, {
+        earnedUsd: 0,
+        settledHourKeys: new Set<number>(),
+        endTotalUsd: currentTotalUsd,
+      });
     }
-    const d = Number(r.delta_usd) || 0;
-    entry.earnedUsd += d;
-    if (d >= 0.0005) entry.settledHourKeys.add(f.hourStartMs);
-    entry.endTotalUsd = r.total_usd;
+  }
+  let dayRunning = baselineTotalUsd;
+  for (const h of sortedAttributedHours) {
+    const evs = byHour.get(h) || [];
+    const hEarned = evs.reduce((s, ev) => s + (Number(ev.row.delta_usd) || 0), 0);
+    dayRunning += hEarned;
+    const dStr = fmtUtc8(h).date;
+    let entry = dayMap.get(dStr);
+    if (!entry) {
+      entry = { earnedUsd: 0, settledHourKeys: new Set<number>(), endTotalUsd: dayRunning };
+      dayMap.set(dStr, entry);
+    }
+    entry.earnedUsd += hEarned;
+    if (hEarned >= 0.0005) entry.settledHourKeys.add(h);
+    entry.endTotalUsd = dayRunning;
   }
 
   const firstDateStr = firstMs !== null ? fmtUtc8(firstMs).date : "";
@@ -878,26 +1010,19 @@ export function getOkxPoolRewardHistory(
       };
     });
 
-  // 3. 最近 15 条真实结算增量事件（精确到分钟，方便核对 OKX 每小时实际发奖时刻）
-  const recentEvents: OkxRewardSettlementEvent[] = rows
-    .filter((r) => (Number(r.delta_usd) || 0) >= 0.0005)
+  // 3. 最近 15 条真实结算增量事件（保留原始探测时刻，若发生延迟归位则附带归属时段）
+  const recentEvents: OkxRewardSettlementEvent[] = alignedEvents
     .slice(-15)
     .reverse()
-    .map((r) => ({
-      sampledAtMs: r.sampled_at,
-      timeLabel: fmtUtc8(r.sampled_at).mdhm,
-      deltaUsd: Number((Number(r.delta_usd) || 0).toFixed(4)),
-      totalUsd: Number((Number(r.total_usd) || 0).toFixed(4)),
-      unclaimedUsd: Number((Number(r.unclaimed_usd) || 0).toFixed(4)),
+    .map((ev) => ({
+      sampledAtMs: ev.row.sampled_at,
+      timeLabel: ev.rawMdhm,
+      deltaUsd: Number((Number(ev.row.delta_usd) || 0).toFixed(4)),
+      totalUsd: Number((Number(ev.row.total_usd) || 0).toFixed(4)),
+      unclaimedUsd: Number((Number(ev.row.unclaimed_usd) || 0).toFixed(4)),
+      attributedHourLabel: ev.attributedHourLabel,
+      delayed: ev.delayed,
     }));
-
-  const trackedEarnedTotalUsd = Number(
-    rows.reduce((s, r) => s + (Number(r.delta_usd) || 0), 0).toFixed(4)
-  );
-  const currentTotalUsd = last ? Number(last.total_usd.toFixed(4)) : 0;
-  const baselineTotalUsd = first
-    ? Number(Math.max(0, currentTotalUsd - trackedEarnedTotalUsd).toFixed(4))
-    : 0;
 
   return {
     walletAddress: walletLower,
