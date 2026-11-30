@@ -137,8 +137,7 @@ function calcPoolPlan(
 ): ComputedPlan {
   const ts = pool.tickSpacing || 10;
   const widthTicks = Math.max(ts * 2, Math.round(widthTicksRaw / ts) * ts);
-  const hasMajor = pool.majorSide !== "none";
-  const targetMajorPct = hasMajor ? Math.min(97, Math.max(50, targetMajorPctRaw)) : 50;
+  const targetMajorPct = Math.min(97, Math.max(3, targetMajorPctRaw));
 
   // 在「展示方向：1 非主流(RWA) = P 主流」下求解精确上界倍数 u = sqrt(P_high / P_now)
   const r = Math.pow(1.0001, widthTicks / 2);
@@ -227,8 +226,9 @@ function calcPoolPlan(
   const estTotalAprUncappedPct = estLpAprPct + estOkxAprUncappedPct;
   const estTotalAprActivePct = estLpAprPct + estOkxAprActivePct;
 
-  // 按所选宽度与偏置比例动态调整预估年化 IL 磨损
-  const biasFactor = actualMajorPct >= 88 ? 0.5 : actualMajorPct >= 75 ? 0.72 : 1.0;
+  // 按所选宽度与偏置比例动态调整预估年化 IL 磨损（双侧极端偏置对称折算）
+  const extremeSidePct = Math.max(actualMajorPct, actualOtherPct);
+  const biasFactor = extremeSidePct >= 88 ? 0.5 : extremeSidePct >= 75 ? 0.72 : 1.0;
   const widthScale = userConcMult / CONC_8PCT;
   const estIlDragAprPct =
     pool.estLvrDragAprPct !== null && pool.estLvrDragAprPct !== undefined
@@ -790,17 +790,39 @@ export default function OkxXLayerPage() {
                         )}
                       </div>
                     </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400">
-                        主流币占比 ({customBiasPct}% 主流 / {100 - customBiasPct}% RWA)
-                      </label>
+                    <div className="flex-1 min-w-[240px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="text-[11px] text-slate-400">
+                          配比偏置（{activeSelected?.plan.majorSymbol || "主流币"}{" "}
+                          <span className="font-mono font-semibold text-emerald-300">{customBiasPct}%</span> /{" "}
+                          {activeSelected?.plan.otherSymbol || "标币"}{" "}
+                          <span className="font-mono font-semibold text-amber-300">{100 - customBiasPct}%</span>）
+                        </label>
+                        <div className="flex items-center gap-1 font-mono text-[10px]">
+                          {[5, 20, 50, 80, 95].map((pct) => (
+                            <button
+                              key={pct}
+                              type="button"
+                              onClick={() => setCustomBiasPct(pct)}
+                              className={`rounded px-1.5 py-0.5 transition ${
+                                customBiasPct === pct
+                                  ? "bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-400/40"
+                                  : "bg-white/[0.05] text-slate-400 hover:bg-white/[0.1] hover:text-white"
+                              }`}
+                              title={`${pct}% ${activeSelected?.plan.majorSymbol || "主流币"} + ${100 - pct}% ${activeSelected?.plan.otherSymbol || "标币"}`}
+                            >
+                              {pct}/{100 - pct}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                       <input
                         type="range"
-                        min={50}
+                        min={3}
                         max={97}
                         value={customBiasPct}
                         onChange={(e) => setCustomBiasPct(Number(e.target.value))}
-                        className="mt-2 w-40 accent-emerald-400"
+                        className="mt-2 w-full max-w-xs accent-emerald-400"
                       />
                     </div>
                   </div>
@@ -1275,7 +1297,8 @@ export default function OkxXLayerPage() {
                   </div>
                   <div className="flex items-center justify-between rounded-lg bg-amber-500/10 px-2.5 py-2 text-xs">
                     <span className="text-amber-200">
-                      仅需买 <strong>{activeSelected.plan.otherSymbol}</strong> ({activeSelected.plan.actualOtherPct.toFixed(1)}%)
+                      {activeSelected.plan.actualOtherPct <= 20 ? "仅需买" : "需投入"}{" "}
+                      <strong>{activeSelected.plan.otherSymbol}</strong> ({activeSelected.plan.actualOtherPct.toFixed(1)}%)
                     </span>
                     <span className="font-mono font-bold text-white">
                       {activeSelected.plan.otherQty.toFixed(4)} ({fmtUsd(activeSelected.plan.otherUsd)})
