@@ -100,16 +100,20 @@ interface ComputedPlan {
   /** 预期纯 LP 净日手续费 & APR (%) */
   estDailyLpUsd: number;
   estLpAprPct: number;
-  /** 预期 OKX 补贴（未封顶理论值 & 100% APY 封顶保守值） */
+  /** 预期 OKX 补贴（未封顶实测值 / 100% 封顶保守值 / 当前所选口径值） */
   estDailyOkxUncappedUsd: number;
   estDailyOkxCappedUsd: number;
+  estDailyOkxActiveUsd: number;
   estOkxAprUncappedPct: number;
   estOkxAprCappedPct: number;
-  /** 合计毛日赚 & 毛 APR */
+  estOkxAprActivePct: number;
+  /** 合计毛日赚 & 毛 APR（按当前所选补贴口径） */
   estDailyTotalCappedUsd: number;
   estDailyTotalUncappedUsd: number;
+  estDailyTotalActiveUsd: number;
   estTotalAprCappedPct: number;
   estTotalAprUncappedPct: number;
+  estTotalAprActivePct: number;
   /** 按所选宽度与偏置动态调整后的年化 IL/LVR 磨损估算 (%) 及扣除 IL 后的预估净 APR */
   estIlDragAprPct: number | null;
   estNetAprCappedPct: number;
@@ -128,7 +132,8 @@ function calcPoolPlan(
   capitalUsd: number,
   widthTicksRaw: number,
   targetMajorPctRaw: number,
-  useReal24hVol: boolean
+  useReal24hVol: boolean,
+  okxUncappedMode: boolean
 ): ComputedPlan {
   const ts = pool.tickSpacing || 10;
   const widthTicks = Math.max(ts * 2, Math.round(widthTicksRaw / ts) * ts);
@@ -212,9 +217,15 @@ function calcPoolPlan(
   const estOkxAprCappedPct = Math.min(OKX_BONUS_APY_CAP_PCT, estOkxAprUncappedPct);
   const estDailyOkxCappedUsd = (capitalUsd * (estOkxAprCappedPct / 100)) / 365;
 
+  const estOkxAprActivePct = okxUncappedMode ? estOkxAprUncappedPct : estOkxAprCappedPct;
+  const estDailyOkxActiveUsd = okxUncappedMode ? estDailyOkxUncappedUsd : estDailyOkxCappedUsd;
+
   const estDailyTotalCappedUsd = estDailyLpUsd + estDailyOkxCappedUsd;
   const estDailyTotalUncappedUsd = estDailyLpUsd + estDailyOkxUncappedUsd;
+  const estDailyTotalActiveUsd = estDailyLpUsd + estDailyOkxActiveUsd;
   const estTotalAprCappedPct = estLpAprPct + estOkxAprCappedPct;
+  const estTotalAprUncappedPct = estLpAprPct + estOkxAprUncappedPct;
+  const estTotalAprActivePct = estLpAprPct + estOkxAprActivePct;
 
   // 按所选宽度与偏置比例动态调整预估年化 IL 磨损
   const biasFactor = actualMajorPct >= 88 ? 0.5 : actualMajorPct >= 75 ? 0.72 : 1.0;
@@ -223,7 +234,7 @@ function calcPoolPlan(
     pool.estLvrDragAprPct !== null && pool.estLvrDragAprPct !== undefined
       ? Number((pool.estLvrDragAprPct * widthScale * biasFactor).toFixed(1))
       : null;
-  const estNetAprCappedPct = estTotalAprCappedPct - (estIlDragAprPct ?? 0);
+  const estNetAprCappedPct = estTotalAprActivePct - (estIlDragAprPct ?? 0);
   const estDailyNetCappedUsd = (capitalUsd * (estNetAprCappedPct / 100)) / 365;
 
   // 触及上界（全变主流币）与触及下界（全变 RWA）相对开仓 HODL 的精确单次 IL（$）
@@ -263,12 +274,16 @@ function calcPoolPlan(
     estLpAprPct,
     estDailyOkxUncappedUsd,
     estDailyOkxCappedUsd,
+    estDailyOkxActiveUsd,
     estOkxAprUncappedPct,
     estOkxAprCappedPct,
+    estOkxAprActivePct,
     estDailyTotalCappedUsd,
     estDailyTotalUncappedUsd,
+    estDailyTotalActiveUsd,
     estTotalAprCappedPct,
-    estTotalAprUncappedPct: estLpAprPct + estOkxAprUncappedPct,
+    estTotalAprUncappedPct,
+    estTotalAprActivePct,
     estIlDragAprPct,
     estNetAprCappedPct,
     estDailyNetCappedUsd,
@@ -282,6 +297,7 @@ export default function OkxXLayerPage() {
   const [activeTab, setActiveTab] = useState<"radar" | "pnl">("radar");
   const [groupFilter, setGroupFilter] = useState<GroupFilter>("live_top");
   const [useReal24hVol, setUseReal24hVol] = useState<boolean>(true);
+  const [okxUncappedMode, setOkxUncappedMode] = useState<boolean>(true);
   const [hideAvoid, setHideAvoid] = useState(true);
   const [searchText, setSearchText] = useState("");
   const [selectedPoolAddr, setSelectedPoolAddr] = useState<string>("");
@@ -365,11 +381,12 @@ export default function OkxXLayerPage() {
         Math.max(100, capitalUsd || 0),
         effectiveWidthTicks,
         bias,
-        useReal24hVol
+        useReal24hVol,
+        okxUncappedMode
       );
       return { pool, plan };
     });
-  }, [poolsResp, capitalUsd, presetMode, effectiveWidthTicks, customBiasPct, useReal24hVol]);
+  }, [poolsResp, capitalUsd, presetMode, effectiveWidthTicks, customBiasPct, useReal24hVol, okxUncappedMode]);
 
   const filteredRows = useMemo(() => {
     const q = searchText.trim().toLowerCase();
@@ -623,7 +640,7 @@ export default function OkxXLayerPage() {
             <span className="font-semibold">净费口径：</span>X Layer V3 已开 25% 协议费，LP 净到手 <span className="font-mono font-bold">0.0375%</span>（下方已扣净）
           </div>
           <div className="rounded-lg border border-violet-500/25 bg-violet-500/[0.06] px-3 py-1.5 text-violet-200/90">
-            <span className="font-semibold">补贴上限：</span>OKX 奖励金最高 <span className="font-mono font-bold">100% APY</span>，须从 OKX 官方页下单
+            <span className="font-semibold">补贴实测：</span>窄区间按活跃占比实发可破 <span className="font-mono font-bold">100% APR</span>（可切换保守封顶），须从 OKX 官方页下单
           </div>
           <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] px-3 py-1.5 text-emerald-200/90">
             <span className="font-semibold">防快照清零：</span>换仓请先在 OKX 开新仓再点本页一键撤旧，切忌空仓撞快照
@@ -854,12 +871,38 @@ export default function OkxXLayerPage() {
                       OKX 7d均值
                     </button>
                   </div>
+                  <div className="flex rounded-lg border border-white/10 bg-slate-950/70 p-0.5 text-[10.5px]">
+                    <button
+                      type="button"
+                      onClick={() => setOkxUncappedMode(true)}
+                      className={`rounded px-2 py-0.5 transition ${
+                        okxUncappedMode
+                          ? "bg-amber-500/25 text-amber-200 font-semibold"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                      title="按实测口径（ETH-USDG 窄区间已实测突破 133% APR）：按合规活跃流动性占比不封顶估算 OKX 补贴"
+                    >
+                      补贴不封顶(实测)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOkxUncappedMode(false)}
+                      className={`rounded px-2 py-0.5 transition ${
+                        !okxUncappedMode
+                          ? "bg-violet-500/25 text-violet-200 font-semibold"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                      title="保守口径：假设单仓 OKX 奖励金最高封顶 100% APR"
+                    >
+                      100%封顶
+                    </button>
+                  </div>
                   <input
                     type="text"
                     placeholder="搜索池子如 OKB / POPMT / NVDA..."
                     value={searchText}
                     onChange={(e) => setSearchText(e.target.value)}
-                    className="w-48 rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+                    className="w-44 rounded-lg border border-white/10 bg-slate-950/80 px-2.5 py-1 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
                   />
                 </div>
               </div>
@@ -986,17 +1029,20 @@ export default function OkxXLayerPage() {
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono">
                               <div className="font-semibold text-emerald-300">
-                                {plan.estTotalAprCappedPct.toFixed(0)}%
+                                {plan.estTotalAprActivePct.toFixed(0)}%
                                 <span className="ml-1 text-[10px] font-normal text-slate-400">
-                                  ({fmtUsd(plan.estDailyTotalCappedUsd)}/d)
+                                  ({fmtUsd(plan.estDailyTotalActiveUsd)}/d)
                                 </span>
                               </div>
                               <div className="text-[10px] text-slate-400">
-                                LP {plan.estLpAprPct.toFixed(0)}% + 补 {plan.estOkxAprCappedPct.toFixed(0)}%
-                                {plan.estOkxAprUncappedPct > 110 && (
+                                LP {plan.estLpAprPct.toFixed(0)}% + 补{" "}
+                                <span className={okxUncappedMode && plan.estOkxAprUncappedPct > 100 ? "text-amber-300 font-semibold" : ""}>
+                                  {plan.estOkxAprActivePct.toFixed(0)}%
+                                </span>
+                                {!okxUncappedMode && plan.estOkxAprUncappedPct > 110 && (
                                   <span className="text-emerald-400/80">
                                     {" "}
-                                    (垫{plan.estOkxAprUncappedPct.toFixed(0)}%)
+                                    (不封顶{plan.estOkxAprUncappedPct.toFixed(0)}%)
                                   </span>
                                 )}
                               </div>
@@ -1017,7 +1063,7 @@ export default function OkxXLayerPage() {
                               <div className="text-[10px] text-slate-400">
                                 {plan.estIlDragAprPct !== null
                                   ? `IL≈-${plan.estIlDragAprPct.toFixed(0)}% · ${fmtUsd(plan.estDailyNetCappedUsd)}/d`
-                                  : `${fmtUsd(plan.estDailyTotalCappedUsd)}/d`}
+                                  : `${fmtUsd(plan.estDailyTotalActiveUsd)}/d`}
                               </div>
                             </td>
                           </tr>
@@ -1271,9 +1317,18 @@ export default function OkxXLayerPage() {
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-400">预期 OKX 补贴 (100%封顶 / 理论)</span>
-                    <span className="font-mono text-violet-300">
-                      {fmtUsd(activeSelected.plan.estDailyOkxCappedUsd)}/d / {fmtUsd(activeSelected.plan.estDailyOkxUncappedUsd)}/d
+                    <span className="text-slate-400">
+                      预期 OKX 补贴 ({okxUncappedMode ? "不封顶实测" : "100%封顶保守"})
+                    </span>
+                    <span className="font-mono text-amber-300">
+                      {fmtUsd(activeSelected.plan.estDailyOkxActiveUsd)}/d ({activeSelected.plan.estOkxAprActivePct.toFixed(0)}%)
+                      {activeSelected.plan.estOkxAprUncappedPct > 100.5 && (
+                        <span className="ml-1 text-[10px] text-slate-400">
+                          {okxUncappedMode
+                            ? `封顶 ${fmtUsd(activeSelected.plan.estDailyOkxCappedUsd)}/d`
+                            : `不封顶 ${fmtUsd(activeSelected.plan.estDailyOkxUncappedUsd)}/d`}
+                        </span>
+                      )}
                     </span>
                   </div>
                   {activeSelected.pool.pairAdrPct !== null && activeSelected.plan.estIlDragAprPct !== null && (

@@ -831,12 +831,15 @@ export function getOkxPoolRewardHistory(
   const last24hEarnedUsd = Number(
     hourly24h.reduce((s, h) => s + h.earnedUsd, 0).toFixed(4)
   );
-  // 用实际已覆盖小时数（至少按 1 小时，且首小时未满时按实际已跑小时数折算）
+  // 若刚开始记录（例如跑了 2.8h 但已经吃满 3 个整点结算），分母至少取已结算小时数，避免首日虚高
   const elapsedSinceFirstHours =
     firstMs !== null ? Math.max(0.25, Math.min(24, (now - firstMs) / 3600_000)) : 0;
+  const settledHours24h = hourly24h.filter((h) => h.earnedUsd >= 0.0005).length;
+  const effectiveHours24h =
+    firstMs !== null ? Math.min(24, Math.max(settledHours24h, elapsedSinceFirstHours)) : 0;
   const trackedHours24h = hourly24h.filter((h) => h.hasData).length;
   const avgPerHour24hUsd =
-    elapsedSinceFirstHours > 0 ? Number((last24hEarnedUsd / elapsedSinceFirstHours).toFixed(4)) : 0;
+    effectiveHours24h > 0 ? Number((last24hEarnedUsd / effectiveHours24h).toFixed(4)) : 0;
   const projectedDailyUsd = Number((avgPerHour24hUsd * 24).toFixed(2));
 
   // 2. 按 UTC+8 自然日汇总自统计以来的每日数据
