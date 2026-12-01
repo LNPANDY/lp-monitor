@@ -1492,6 +1492,11 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       const bonusApyPct =
         remote?.bonusApyPct ?? (tvl > 0 ? Math.min(100, ((m.okxDailyUsd * 365) / tvl) * 100) : 0);
       const totalApyPct = remote?.totalApyPct ?? baseApyPct + bonusApyPct;
+      // 动态反推当前周期 OKX 单池真实日补贴预算（tvl * bonusApy / 365），换期/调预算时 3 分钟自动同步
+      const liveOkxDailyUsd =
+        remote && remote.tvl > 0
+          ? Number(((remote.tvl * (remote.bonusApyPct / 100)) / 365).toFixed(2))
+          : m.okxDailyUsd;
 
       const depth8pctUsd = tvl > 0 && r.effConc > 0 ? tvl * (r.effConc / CONC_8PCT) : 0;
       const poolDailyLpFeeUsd = ((baseApyPct / 100) * tvl) / 365;
@@ -1691,7 +1696,7 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       const refShare = depth8pctUsd > 0 ? refCap / (depth8pctUsd + refCap) : 0;
       const effDailyLp = realDailyLpFeeUsd !== null ? realDailyLpFeeUsd : poolDailyLpFeeUsd;
       const refLpApr = refCap > 0 ? ((effDailyLp * refShare * 365) / refCap) * 100 : 0;
-      const refOkxUncapped = refCap > 0 ? ((m.okxDailyUsd * refShare * 365) / refCap) * 100 : 0;
+      const refOkxUncapped = refCap > 0 ? ((liveOkxDailyUsd * refShare * 365) / refCap) * 100 : 0;
       const refOkxCapped = Math.min(100, refOkxUncapped);
       const refGrossApr = refLpApr + refOkxCapped;
       const biasIlFactor = m.majorSide !== "none" && m.recommendedBiasPct >= 88 ? 0.5 : 1.0;
@@ -1740,6 +1745,7 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
 
       return {
         ...m,
+        okxDailyUsd: liveOkxDailyUsd,
         okxUrl: `${OKX_PRODUCT_URL_BASE}/${m.detailPath}`,
         currentTick: r.currentTick,
         sqrtPriceX96: r.sqrtPriceX96.toString(),
