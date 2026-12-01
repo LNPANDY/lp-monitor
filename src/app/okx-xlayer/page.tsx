@@ -1101,9 +1101,9 @@ export default function OkxXLayerPage() {
           {/* 右侧：选中池子的 95/5 偏置精准开仓计算器 & 一键直达 OKX 面板 */}
           <div className="xl:col-span-4">
             {activeSelected ? (
-              <div className="sticky top-16 space-y-3 rounded-2xl border border-cyan-500/25 bg-slate-900/80 p-4 backdrop-blur">
+              <div className="sticky top-16 max-h-[calc(100vh-5rem)] overflow-y-auto space-y-2.5 rounded-2xl border border-cyan-500/25 bg-slate-900/80 p-3.5 backdrop-blur">
                 <div className="flex items-start justify-between gap-2">
-                  <div className="space-y-1.5">
+                  <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <h2 className="text-base font-bold text-white">{activeSelected.pool.name}</h2>
                       <span
@@ -1121,6 +1121,19 @@ export default function OkxXLayerPage() {
                         {GROUP_BADGE[activeSelected.pool.strategyGroup].label}
                       </span>
                     </div>
+                  </div>
+                  <a
+                    href={activeSelected.pool.okxUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-cyan-500 to-emerald-500 px-2.5 py-1.5 text-[11px] font-bold text-slate-950 shadow-md shadow-cyan-500/20 transition hover:brightness-110"
+                    title="打开 OKX 官方申购页（100% 合规享补贴）"
+                  >
+                    ↗ OKX 申购
+                  </a>
+                </div>
+                <div className="space-y-1">
+                  <div>
                     {activeSelected.pool.riskFlags && activeSelected.pool.riskFlags.length > 0 && (
                       <div className="flex flex-wrap gap-1">
                         {activeSelected.pool.riskFlags.map((rf, i) => (
