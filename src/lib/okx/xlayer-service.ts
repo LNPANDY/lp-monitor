@@ -250,6 +250,7 @@ interface CacheBox {
   inflight: Promise<OkxPoolsSnapshotResponse> | null;
   multMap: Record<string, number>;
   multFetchedAt: number;
+  multInflight: Promise<Record<string, number>> | null;
   geckoMap: Record<string, GeckoPoolStat>;
   geckoFetchedAt: number;
   crypto1hMap: Record<string, CryptoPulseData>;
@@ -263,6 +264,10 @@ interface CacheBox {
     macroFutures: MacroAssetPulse[];
   };
   yfLiveFetchedAt: number;
+  yfLiveInflight: Promise<{
+    quotes: Record<string, RealStockQuoteUsd>;
+    macroFutures: MacroAssetPulse[];
+  }> | null;
   yfHistMap: Record<string, HistVolEntry>;
   yfHistFetchedAt: number;
 }
@@ -285,6 +290,7 @@ function getCache(): CacheBox {
       inflight: null,
       multMap: {},
       multFetchedAt: 0,
+      multInflight: null,
       geckoMap: {},
       geckoFetchedAt: 0,
       crypto1hMap: {},
@@ -295,6 +301,7 @@ function getCache(): CacheBox {
       okxEventFetchedAt: 0,
       yfLive: { quotes: {}, macroFutures: [] },
       yfLiveFetchedAt: 0,
+      yfLiveInflight: null,
       yfHistMap: {},
       yfHistFetchedAt: 0,
     } as CacheBox;
@@ -633,48 +640,59 @@ async function fetchGeckoTerminalXLayerPools(force = false): Promise<Record<stri
   return cache.geckoMap;
 }
 
-/** 一次 Multicall3 读取所有 wXXXx (ERC-4626) 股息包装乘数 convertToAssets(1e18)（30 分钟缓存）。 */
+/** 一次 Multicall3 读取所有 wXXXx (ERC-4626) 股息包装乘数 convertToAssets(1e18)（30 分钟缓存，singleflight 去重）。 */
 async function fetchWrappedRwaMultipliers(): Promise<Record<string, number>> {
   const cache = getCache();
   const now = Date.now();
   if (Object.keys(cache.multMap).length > 0 && now - cache.multFetchedAt < MULT_TTL_MS) {
     return cache.multMap;
   }
-  const wrappedAddrs = new Set<string>();
-  for (const p of OKX_XLAYER_POOLS) {
-    if (p.token0Symbol.startsWith("w")) wrappedAddrs.add(p.token0);
-    if (p.token1Symbol.startsWith("w")) wrappedAddrs.add(p.token1);
-  }
-  const list = Array.from(wrappedAddrs);
-  const oneE18 = 10n ** 18n;
-  const out: Record<string, number> = {};
+  if (cache.multInflight) return cache.multInflight;
 
+  const task = (async () => {
+    const wrappedAddrs = new Set<string>();
+    for (const p of OKX_XLAYER_POOLS) {
+      if (p.token0Symbol.startsWith("w")) wrappedAddrs.add(p.token0);
+      if (p.token1Symbol.startsWith("w")) wrappedAddrs.add(p.token1);
+    }
+    const list = Array.from(wrappedAddrs);
+    const oneE18 = 10n ** 18n;
+    const out: Record<string, number> = {};
+
+    try {
+      const res = await xlayerClient.multicall({
+        contracts: list.map((addr) => ({
+          address: addr as Address,
+          abi: ERC4626_ABI,
+          functionName: "convertToAssets" as const,
+          args: [oneE18] as const,
+        })),
+        allowFailure: true,
+      });
+      res.forEach((r, idx) => {
+        const addr = list[idx];
+        if (r.status === "success") {
+          const m = Number(formatUnits(r.result as bigint, 18));
+          out[addr] = Number.isFinite(m) && m > 0.5 && m < 5 ? m : 1;
+        } else {
+          out[addr] = 1;
+        }
+      });
+    } catch {
+      for (const addr of list) out[addr] = cache.multMap[addr] ?? 1;
+    }
+
+    cache.multMap = out;
+    cache.multFetchedAt = Date.now();
+    return out;
+  })();
+
+  cache.multInflight = task;
   try {
-    const res = await xlayerClient.multicall({
-      contracts: list.map((addr) => ({
-        address: addr as Address,
-        abi: ERC4626_ABI,
-        functionName: "convertToAssets" as const,
-        args: [oneE18] as const,
-      })),
-      allowFailure: true,
-    });
-    res.forEach((r, idx) => {
-      const addr = list[idx];
-      if (r.status === "success") {
-        const m = Number(formatUnits(r.result as bigint, 18));
-        out[addr] = Number.isFinite(m) && m > 0.5 && m < 5 ? m : 1;
-      } else {
-        out[addr] = 1;
-      }
-    });
-  } catch {
-    for (const addr of list) out[addr] = cache.multMap[addr] ?? 1;
+    return await task;
+  } finally {
+    if (cache.multInflight === task) cache.multInflight = null;
   }
-
-  cache.multMap = out;
-  cache.multFetchedAt = now;
-  return out;
 }
 
 const MACRO_YF_SPECS: Array<{ ticker: string; symbol: string; label: string; category: "FUTURES" | "INDEX" }> = [
@@ -685,7 +703,7 @@ const MACRO_YF_SPECS: Array<{ ticker: string; symbol: string; label: string; cat
   { ticker: "^HSI", symbol: "^HSI", label: "恒生指数", category: "INDEX" },
 ];
 
-/** 并行从 Yahoo Finance 拉取全部美股/港股/欧股实时报价（含盘前/盘后）+ 5 大宏观期货风向标（3 分钟缓存）。 */
+/** 并行从 Yahoo Finance 拉取全部美股/港股/欧股实时报价（含盘前/盘后）+ 5 大宏观期货风向标（3 分钟缓存，singleflight 去重）。 */
 async function fetchRealStockQuotesAndMacro(force = false): Promise<{
   quotes: Record<string, RealStockQuoteUsd>;
   macroFutures: MacroAssetPulse[];
@@ -699,6 +717,11 @@ async function fetchRealStockQuotesAndMacro(force = false): Promise<{
   ) {
     return cache.yfLive;
   }
+  if (!force && cache.yfLiveInflight) {
+    return cache.yfLiveInflight;
+  }
+
+  const run = async () => {
 
   const uniqueTickers = Array.from(
     new Set([
@@ -850,9 +873,97 @@ async function fetchRealStockQuotesAndMacro(force = false): Promise<{
 
   if (Object.keys(quotes).length > 0) {
     cache.yfLive = { quotes, macroFutures };
-    cache.yfLiveFetchedAt = now;
+    cache.yfLiveFetchedAt = Date.now();
   }
   return cache.yfLive;
+  };
+
+  const task = run();
+  cache.yfLiveInflight = task;
+  try {
+    return await task;
+  } finally {
+    if (cache.yfLiveInflight === task) cache.yfLiveInflight = null;
+  }
+}
+
+export interface LiveRwaStockQuote {
+  symbol: string;            // 现实股市代码（如 "9992.HK" / "NVDA"）
+  ticker: string;            // Yahoo Finance 代码
+  market: "US" | "HK" | "EU" | "ETF";
+  /** 已乘以 ERC-4626 包装乘数的等效美元价（直接对应链上 wXXXx/XXXx 单价） */
+  price: number;
+  /** 未乘包装乘数的底层现实股价（USD） */
+  unwrappedPriceUsd: number;
+  /** 常规交易时段收盘/现价（USD，已乘包装乘数） */
+  regPriceUsd: number;
+  wrapMultiplier: number;
+  session: "PRE" | "POST" | "REGULAR";
+  extTime: string | null;
+  change24hPct: number | null;
+}
+
+/**
+ * 供首页仓位监控与 `/api/cex-quote` 复用的现实股价实时映射：
+ *  - 共享 3 分钟 Yahoo Finance 实时报价缓存（含美股盘前/盘后、港股/欧股汇率折美元）
+ *  - 共享 30 分钟 Multicall3 包装乘数缓存（自动换算 wXXXx 股息复利系数）
+ *  - 同时输出 byAddr（精确到 X Layer 币股合约地址）与 byBase（按标准化 ticker 兜底）
+ */
+export async function getLiveRwaStockQuotes(): Promise<{
+  byAddr: Record<string, LiveRwaStockQuote>;
+  byBase: Record<string, LiveRwaStockQuote>;
+}> {
+  const [yfLive, multMap] = await Promise.all([
+    fetchRealStockQuotesAndMacro(false),
+    fetchWrappedRwaMultipliers(),
+  ]);
+
+  const byBase: Record<string, LiveRwaStockQuote> = {};
+  for (const [baseKey, q] of Object.entries(yfLive.quotes)) {
+    if (!q || !(q.extUsd > 0)) continue;
+    byBase[baseKey] = {
+      symbol: q.ticker,
+      ticker: q.ticker,
+      market: q.market,
+      price: q.extUsd,
+      unwrappedPriceUsd: q.extUsd,
+      regPriceUsd: q.regUsd,
+      wrapMultiplier: 1,
+      session: q.session,
+      extTime: q.extTime,
+      change24hPct: q.chgPct,
+    };
+  }
+
+  const byAddr: Record<string, LiveRwaStockQuote> = {};
+  for (const p of OKX_XLAYER_POOLS) {
+    const sides: Array<{ addr: string; sym: string }> = [
+      { addr: p.token0, sym: p.token0Symbol },
+      { addr: p.token1, sym: p.token1Symbol },
+    ];
+    for (const { addr, sym } of sides) {
+      const addrLower = addr.toLowerCase();
+      if (byAddr[addrLower]) continue;
+      const baseKey = cleanRwaBaseKey(sym);
+      const q = yfLive.quotes[baseKey];
+      if (!q || !(q.extUsd > 0)) continue;
+      const mult = sym.startsWith("w") ? multMap[addr] ?? multMap[addrLower] ?? 1 : 1;
+      byAddr[addrLower] = {
+        symbol: q.ticker,
+        ticker: q.ticker,
+        market: q.market,
+        price: q.extUsd * mult,
+        unwrappedPriceUsd: q.extUsd,
+        regPriceUsd: q.regUsd * mult,
+        wrapMultiplier: mult,
+        session: q.session,
+        extTime: q.extTime,
+        change24hPct: q.chgPct,
+      };
+    }
+  }
+
+  return { byAddr, byBase };
 }
 
 /** 拉取全部股票与商品期货近 7 个交易日日线（用于计算 5d ADR 及股-指配对比价波动率，30 分钟缓存）。 */
@@ -946,8 +1057,8 @@ function computePairRatioAdr(
   };
 }
 
-function cleanRwaBaseKey(sym: string): string {
-  return sym.replace(/^w/, "").replace(/[xy]$/, "");
+export function cleanRwaBaseKey(sym: string): string {
+  return sym.trim().replace(/^w(?=[A-Z])/, "").replace(/(?:on|[xy])$/, "");
 }
 
 /** 拉取 OKX X-Liquidity 活动页实时 TVL 与 APY（3 分钟缓存，优雅降级）。 */

@@ -22,11 +22,39 @@ export interface LiveCexMapping {
   inverted: boolean;
 }
 
+export interface LiveRwaStockQuote {
+  symbol: string;
+  ticker: string;
+  market: "US" | "HK" | "EU" | "ETF";
+  price: number;
+  unwrappedPriceUsd: number;
+  regPriceUsd: number;
+  wrapMultiplier: number;
+  session: "PRE" | "POST" | "REGULAR";
+  extTime: string | null;
+  change24hPct: number | null;
+}
+
 export interface LivePairCexAnalysis {
   token0CexSymbol: string;
   token1CexSymbol: string;
   token0PriceUsd: number;
   token1PriceUsd: number;
+  /** 报价来源：cex（币安现货）或 stock（现实股市美股/港股/欧股折美元） */
+  priceSource?: "cex" | "stock";
+  /** 若交易对包含币股 RWA，附带现实股价元数据（代码、市场、盘前/盘中/盘后、涨跌幅、包装乘数） */
+  stockMeta?: {
+    ticker: string;
+    market: "US" | "HK" | "EU" | "ETF";
+    session: "PRE" | "POST" | "REGULAR";
+    extTime: string | null;
+    regPriceUsd: number;
+    unwrappedPriceUsd: number;
+    wrapMultiplier: number;
+    change24hPct: number | null;
+    /** 若双边都是币股（如 wAMZNx/wQQQx），标注比价双方 ticker */
+    pairTickerLabel?: string;
+  };
   /** 1 token0 = dexRate token1（未翻转原始口径） */
   dexRate: number;
   /** 1 token0 = cexRate token1（未翻转原始口径） */
@@ -307,6 +335,28 @@ export function useBinanceRealtime() {
     return items;
   }, [quotesBySymbol]);
 
+  const rwaQuotesByAddr = (snap?.rwaQuotesByAddr ?? {}) as Record<string, LiveRwaStockQuote>;
+  const rwaQuotesByBase = (snap?.rwaQuotesByBase ?? {}) as Record<string, LiveRwaStockQuote>;
+
+  const getRwaStockQuote = useCallback(
+    (tokenAddr: string | undefined, symbolFallback?: string): LiveRwaStockQuote | null => {
+      if (tokenAddr) {
+        const hit = rwaQuotesByAddr[tokenAddr.toLowerCase()];
+        if (hit && hit.price > 0) return hit;
+      }
+      if (symbolFallback) {
+        const baseKey = symbolFallback
+          .trim()
+          .replace(/^w(?=[A-Z])/, "")
+          .replace(/(?:on|[xy])$/, "");
+        const hit = rwaQuotesByBase[baseKey] ?? rwaQuotesByBase[baseKey.toUpperCase()];
+        if (hit && hit.price > 0) return hit;
+      }
+      return null;
+    },
+    [rwaQuotesByAddr, rwaQuotesByBase]
+  );
+
   const getTokenPriceUsd = useCallback(
     (chainId: number | undefined, tokenAddr: string | undefined, symbolFallback?: string): number => {
       if (tokenAddr) {
@@ -337,14 +387,16 @@ export function useBinanceRealtime() {
           return quotesBySymbol["LINKUSDT"]?.price ?? quotesBySymbol["LINKUSDC"]?.price ?? 0;
         }
       }
+      const rwa = getRwaStockQuote(tokenAddr, symbolFallback);
+      if (rwa && rwa.price > 0) return rwa.price;
       return 0;
     },
-    [quotesByAddr, quotesBySymbol]
+    [quotesByAddr, quotesBySymbol, getRwaStockQuote]
   );
 
   /**
    * 给定任意池子或仓位的 token0/token1、链上当前价格（1 token0 = dexRate token1）、当前 tick 与区间 [tickLower, tickUpper]，
-   * 实时计算币安汇率、差价、投影 Tick（Implied Tick）及双指针在区间内的位置百分比。
+   * 实时计算币安汇率（或币股现实股价汇率）、差价、投影 Tick（Implied Tick）及双指针在区间内的位置百分比。
    */
   const analyzePairCex = useCallback(
     (
@@ -369,15 +421,19 @@ export function useBinanceRealtime() {
       const q1 =
         (chainId !== undefined ? quotesByAddr.get(`${chainId}:${t1Lower}`) : undefined) ??
         quotesByAddr.get(t1Lower);
+      const rwa0 = !q0 ? getRwaStockQuote(token0, token0Symbol) : null;
+      const rwa1 = !q1 ? getRwaStockQuote(token1, token1Symbol) : null;
 
-      const p0 = q0?.price ?? getTokenPriceUsd(chainId, token0, token0Symbol);
-      const p1 = q1?.price ?? getTokenPriceUsd(chainId, token1, token1Symbol);
+      const p0 = q0?.price ?? rwa0?.price ?? getTokenPriceUsd(chainId, token0, token0Symbol);
+      const p1 = q1?.price ?? rwa1?.price ?? getTokenPriceUsd(chainId, token1, token1Symbol);
 
       const cexRate = p0 > 0 && p1 > 0 ? p0 / p1 : 0;
       if (!Number.isFinite(cexRate) || cexRate <= 0) return null;
 
-      const sym0Cex = q0?.symbol || token0Symbol || "TOKEN0";
-      const sym1Cex = q1?.symbol || token1Symbol || "USDC";
+      const isStockPair = !!(rwa0 || rwa1);
+      const primaryRwa = rwa0 || rwa1;
+      const sym0Cex = q0?.symbol || rwa0?.ticker || token0Symbol || "TOKEN0";
+      const sym1Cex = q1?.symbol || rwa1?.ticker || token1Symbol || "USDC";
 
       const diff = (dexRate - cexRate) / cexRate;
       const absDiff = Math.abs(diff);
@@ -395,7 +451,7 @@ export function useBinanceRealtime() {
 
       // 扣除池子单边 Swap 手续费死角（±feeTicks）后的真实套利目标 Tick：
       // - 当 |tickDelta| <= feeTicks（处于手续费死角内，如 0.30% 池价差 27 tick < 30 tick）时，套利无法获利，池子不会被推动（arbTickDelta = 0，impliedTick = currentTick）
-      // - 当 |tickDelta| > feeTicks 时，套利机器人最多将池子 Tick 推到离币安裸价还差 feeTicks 的边界（rawImpliedTick ∓ feeTicks）
+      // - 当 |tickDelta| > feeTicks 时，套利机器人最多将池子 Tick 推到离外部裸价还差 feeTicks 的边界（rawImpliedTick ∓ feeTicks）
       const arbTickDelta =
         Math.abs(tickDelta) <= feeTicks
           ? 0
@@ -424,6 +480,22 @@ export function useBinanceRealtime() {
         token1CexSymbol: sym1Cex,
         token0PriceUsd: p0,
         token1PriceUsd: p1,
+        priceSource: isStockPair ? "stock" : "cex",
+        ...(primaryRwa
+          ? {
+              stockMeta: {
+                ticker: primaryRwa.ticker,
+                market: primaryRwa.market,
+                session: primaryRwa.session,
+                extTime: primaryRwa.extTime,
+                regPriceUsd: primaryRwa.regPriceUsd,
+                unwrappedPriceUsd: primaryRwa.unwrappedPriceUsd,
+                wrapMultiplier: primaryRwa.wrapMultiplier,
+                change24hPct: primaryRwa.change24hPct,
+                ...(rwa0 && rwa1 ? { pairTickerLabel: `${rwa0.ticker}/${rwa1.ticker}` } : {}),
+              },
+            }
+          : {}),
         dexRate,
         cexRate,
         diff,
@@ -450,7 +522,7 @@ export function useBinanceRealtime() {
         isArbCritical,
       };
     },
-    [quotesByAddr, getTokenPriceUsd]
+    [quotesByAddr, getTokenPriceUsd, getRwaStockQuote]
   );
 
   const effectiveLatencyMs = wsConnected
@@ -464,6 +536,8 @@ export function useBinanceRealtime() {
     tickerList,
     quotesBySymbol,
     quotesByAddr,
+    rwaQuotesByAddr,
+    getRwaStockQuote,
     getTokenPriceUsd,
     getTokenUsdPrice: getTokenPriceUsd,
     analyzePairCex,

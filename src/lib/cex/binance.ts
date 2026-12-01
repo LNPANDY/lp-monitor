@@ -16,6 +16,7 @@
  * 该模块不依赖 viem / better-sqlite3，纯网络 + DB 读取，方便单测与复用。
  */
 import { getDb } from "../db";
+import { getLiveRwaStockQuotes, type LiveRwaStockQuote } from "../okx/xlayer-service";
 
 /** 币安 REST 域名列表：优先使用官方无地域限制的纯行情加速节点 data-api.binance.vision（避免美区/云主机 HTTP 451），自动故障转移。 */
 const BINANCE_HOSTS = process.env.BINANCE_HOST
@@ -282,6 +283,15 @@ export async function getLiveCexSnapshot(force = false) {
     return !c || now - c.ts > 15_000;
   });
 
+  // 并行拉取美股/港股/欧股实时股价（共享 3 分钟 Yahoo 缓存 + 30 分钟包装乘数缓存，最多等 2.5s 防阻塞）
+  const rwaPromise: Promise<{
+    byAddr: Record<string, LiveRwaStockQuote>;
+    byBase: Record<string, LiveRwaStockQuote>;
+  } | null> = Promise.race([
+    getLiveRwaStockQuotes().catch(() => null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+  ]);
+
   if (need24hr && symbols.length > 0) {
     const param = encodeURIComponent(JSON.stringify(symbols));
     const data24 = (await fetchFromBinanceHosts(
@@ -326,6 +336,10 @@ export async function getLiveCexSnapshot(force = false) {
     }
   }
 
+  const rwaRes = await rwaPromise;
+  const rwaQuotesByAddr = rwaRes?.byAddr ?? _lastSnapshotData?.rwaQuotesByAddr ?? {};
+  const rwaQuotesByBase = rwaRes?.byBase ?? _lastSnapshotData?.rwaQuotesByBase ?? {};
+
   _lastSnapshotTs = now;
   _lastSnapshotData = {
     updatedAt: new Date(now).toISOString(),
@@ -333,6 +347,8 @@ export async function getLiveCexSnapshot(force = false) {
     host: _lastHostUsed,
     quotesBySymbol,
     quotesByChainAddr,
+    rwaQuotesByAddr,
+    rwaQuotesByBase,
     mappings: mappingsList,
   };
   return _lastSnapshotData;

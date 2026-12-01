@@ -2701,14 +2701,64 @@ function PositionCard({
           </span>
         </Row>
         {liveCex && (
-          <Row label={`CEX 实时汇率 (${displayToken0Cex}÷${displayToken1Cex})`}>
-            <span className="font-mono text-cyan-200">
+          <Row
+            label={
+              liveCex.priceSource === "stock" && liveCex.stockMeta
+                ? `现实股价 (${liveCex.stockMeta.pairTickerLabel || liveCex.stockMeta.ticker} · ${
+                    liveCex.stockMeta.market === "HK"
+                      ? "港股"
+                      : liveCex.stockMeta.market === "EU"
+                        ? "欧股"
+                        : liveCex.stockMeta.market === "ETF"
+                          ? "ETF"
+                          : "美股"
+                  }${
+                    liveCex.stockMeta.session === "PRE"
+                      ? "盘前"
+                      : liveCex.stockMeta.session === "POST"
+                        ? "盘后"
+                        : ""
+                  })`
+                : `CEX 实时汇率 (${displayToken0Cex}÷${displayToken1Cex})`
+            }
+          >
+            <span
+              className="font-mono text-cyan-200"
+              title={
+                liveCex.priceSource === "stock" && liveCex.stockMeta
+                  ? `Yahoo Finance 实时报价 (${liveCex.stockMeta.ticker}${
+                      liveCex.stockMeta.extTime ? ` · ${liveCex.stockMeta.extTime} UTC+8` : ""
+                    })${
+                      Math.abs(liveCex.stockMeta.wrapMultiplier - 1) > 0.0002
+                        ? ` · 底层 $${liveCex.stockMeta.unwrappedPriceUsd.toFixed(4)} × 包装乘数 ${liveCex.stockMeta.wrapMultiplier.toFixed(4)}`
+                        : ""
+                    }`
+                  : undefined
+              }
+            >
               1 {displaySym0} = {fmtFull(displayCexRate)} {displaySym1}
+              {liveCex.priceSource === "stock" &&
+                liveCex.stockMeta &&
+                liveCex.stockMeta.change24hPct !== null && (
+                  <span
+                    className={`ml-1.5 text-xs ${
+                      liveCex.stockMeta.change24hPct >= 0 ? "text-emerald-300" : "text-rose-300"
+                    }`}
+                  >
+                    {liveCex.stockMeta.change24hPct >= 0 ? "+" : ""}
+                    {liveCex.stockMeta.change24hPct.toFixed(2)}%
+                  </span>
+                )}
+              {liveCex.priceSource === "stock" && liveCex.stockMeta?.extTime && (
+                <span className="ml-1.5 text-[11px] text-ink-muted">
+                  ({liveCex.stockMeta.extTime})
+                </span>
+              )}
             </span>
           </Row>
         )}
         {liveCex && cexDiffView && (
-          <Row label="CEX 实时价差">
+          <Row label={liveCex.priceSource === "stock" ? "现股价差" : "CEX 实时价差"}>
             <span
               className={`font-mono ${
                 !liveCex.withinFeeDeadzone
@@ -2719,7 +2769,14 @@ function PositionCard({
               差 {pctSigned(cexDiffView.displayDiff)}
             </span>
             <span className="ml-1.5 font-mono text-xs text-ink-soft">
-              ({cexDiffView.dexHigherThanCex ? "DEX 高于币安" : "DEX 低于币安"} · 死角±
+              ({cexDiffView.dexHigherThanCex
+                ? liveCex.priceSource === "stock"
+                  ? "DEX 高于现股"
+                  : "DEX 高于币安"
+                : liveCex.priceSource === "stock"
+                  ? "DEX 低于现股"
+                  : "DEX 低于币安"}{" "}
+              · 死角±
               {(liveCex.feeRate * 100).toFixed(2)}%)
             </span>
           </Row>
@@ -2741,7 +2798,7 @@ function PositionCard({
                 }%`,
               }}
             />
-            {/* 链上现价 与 币安扣费目标价 之间的套利牵引带 */}
+            {/* 链上现价 与 外部参考扣费目标价 之间的套利牵引带 */}
             {impliedClampedPct !== null && pullWidthPct > 0.5 && (
               <div
                 className="absolute inset-y-0 rounded bg-amber-400/30"
@@ -2749,7 +2806,11 @@ function PositionCard({
                   left: `${pullLeftPct}%`,
                   width: `${pullWidthPct}%`,
                 }}
-                title="链上现价与币安扣费目标价之间的套利牵引区"
+                title={
+                  liveCex?.priceSource === "stock"
+                    ? "链上现价与现实股价扣费目标价之间的套利牵引区"
+                    : "链上现价与币安扣费目标价之间的套利牵引区"
+                }
               />
             )}
             {/* 指针 1：链上当前价格位置 */}
@@ -2761,14 +2822,14 @@ function PositionCard({
               }}
               title={`链上现价: ${displayPrice0} ${displaySym1} (距下界 ${displayMarginLower.toFixed(1)}% / 距上界 ${displayMarginUpper.toFixed(1)}%)`}
             />
-            {/* 指针 2：币安扣费目标价位置 */}
+            {/* 指针 2：币安 / 现实股价扣费目标价位置 */}
             {impliedClampedPct !== null && liveCex && displayImpliedMarginLower !== null && (
               <div
                 className="absolute top-1/2 h-4 w-1.5 -translate-y-1/2 rounded border border-amber-200 bg-amber-400 shadow-[0_0_8px_#f59e0b]"
                 style={{
                   left: `${impliedClampedPct}%`,
                 }}
-                title={`⚡ 币安扣费目标价: ≈ ${impliedDisplayPrice} ${displaySym1} (距下界 ${displayImpliedMarginLower.toFixed(1)}%)`}
+                title={`⚡ ${liveCex.priceSource === "stock" ? "现实股价" : "币安"}扣费目标价: ≈ ${impliedDisplayPrice} ${displaySym1} (距下界 ${displayImpliedMarginLower.toFixed(1)}%)`}
               />
             )}
           </div>
@@ -2787,7 +2848,7 @@ function PositionCard({
                       : "text-amber-300"
                 }
               >
-                ⚡ 币安扣费目标 {displayImpliedMarginLower.toFixed(1)}%
+                ⚡ {liveCex.priceSource === "stock" ? "现股" : "币安"}扣费目标 {displayImpliedMarginLower.toFixed(1)}%
                 {!liveCex.impliedInRange
                   ? displayImpliedMarginLower >= 100
                     ? " (套利将涨穿上界)"
