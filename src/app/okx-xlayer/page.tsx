@@ -297,7 +297,7 @@ export default function OkxXLayerPage() {
   const [activeTab, setActiveTab] = useState<"radar" | "pnl">("radar");
   const [groupFilter, setGroupFilter] = useState<GroupFilter>("live_top");
   const [useReal24hVol, setUseReal24hVol] = useState<boolean>(true);
-  const [okxUncappedMode, setOkxUncappedMode] = useState<boolean>(true);
+  const [okxUncappedMode, setOkxUncappedMode] = useState<boolean>(false);
   const [hideAvoid, setHideAvoid] = useState(true);
   const [searchText, setSearchText] = useState("");
   const [selectedPoolAddr, setSelectedPoolAddr] = useState<string>("");
@@ -896,27 +896,27 @@ export default function OkxXLayerPage() {
                   <div className="flex rounded-lg border border-white/10 bg-slate-950/70 p-0.5 text-[10.5px]">
                     <button
                       type="button"
-                      onClick={() => setOkxUncappedMode(true)}
-                      className={`rounded px-2 py-0.5 transition ${
-                        okxUncappedMode
-                          ? "bg-amber-500/25 text-amber-200 font-semibold"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                      title="按实测口径（ETH-USDG 窄区间已实测突破 133% APR）：按合规活跃流动性占比不封顶估算 OKX 补贴"
-                    >
-                      补贴不封顶(实测)
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => setOkxUncappedMode(false)}
                       className={`rounded px-2 py-0.5 transition ${
                         !okxUncappedMode
                           ? "bg-violet-500/25 text-violet-200 font-semibold"
                           : "text-slate-400 hover:text-slate-200"
                       }`}
-                      title="保守口径：假设单仓 OKX 奖励金最高封顶 100% APR"
+                      title="实测口径（wPOPMTx-USDC #90942 实测验证）：单仓 OKX 奖励按 100% APR 硬封顶；超出 100% 时可适当放宽区间降 IL 不丢补贴"
                     >
-                      100%封顶
+                      100%封顶(实测)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOkxUncappedMode(true)}
+                      className={`rounded px-2 py-0.5 transition ${
+                        okxUncappedMode
+                          ? "bg-amber-500/25 text-amber-200 font-semibold"
+                          : "text-slate-400 hover:text-slate-200"
+                      }`}
+                      title="理论不封顶参考：按合规活跃流动性占比直分全池补贴，用于判断当前区间相对 100% 硬顶的富裕倍数"
+                    >
+                      不封顶参考
                     </button>
                   </div>
                   <input
@@ -1342,7 +1342,7 @@ export default function OkxXLayerPage() {
                   </div>
                   <div className="flex justify-between">
                     <span className="text-slate-400">
-                      预期 OKX 补贴 ({okxUncappedMode ? "不封顶实测" : "100%封顶保守"})
+                      预期 OKX 补贴 ({okxUncappedMode ? "不封顶参考" : "100%硬顶实测"})
                     </span>
                     <span className="font-mono text-amber-300">
                       {fmtUsd(activeSelected.plan.estDailyOkxActiveUsd)}/d ({activeSelected.plan.estOkxAprActivePct.toFixed(0)}%)
