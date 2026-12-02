@@ -24,6 +24,7 @@ import {
   OkxRewardHistoryModal,
   type OkxRewardHistoryTarget,
 } from "@/components/okx-reward-history-modal";
+import { OKX_XLAYER_POOLS, OKX_PRODUCT_URL_BASE } from "@/lib/okx/xlayer-catalog";
 
 /** 推送冷却可选值（分钟） */
 const COOLDOWN_OPTIONS = [0, 2, 5, 10, 20, 30, 60];
@@ -3714,6 +3715,49 @@ function PositionCard({
             查看 Pool
           </a>
         )}
+        {(() => {
+          const isXLayer = /x\s*layer/i.test(p.chain_name || "");
+          if (!isXLayer) return null;
+          const poolLower = (p.pool || "").toLowerCase();
+          const t0Lower = (p.token0 || "").toLowerCase();
+          const t1Lower = (p.token1 || "").toLowerCase();
+          const invId = feeMetrics?.okxInvestmentId;
+          const cat =
+            OKX_XLAYER_POOLS.find((c) => c.poolAddress.toLowerCase() === poolLower) ??
+            (invId ? OKX_XLAYER_POOLS.find((c) => c.investmentId === invId) : undefined) ??
+            OKX_XLAYER_POOLS.find(
+              (c) =>
+                (c.token0.toLowerCase() === t0Lower && c.token1.toLowerCase() === t1Lower) ||
+                (c.token0.toLowerCase() === t1Lower && c.token1.toLowerCase() === t0Lower)
+            );
+          let okxUrl: string | null = cat ? `${OKX_PRODUCT_URL_BASE}/${cat.detailPath}` : null;
+          if (!okxUrl && poolLower === "0x472a136cc430cb6fc27870fe8e973a2891abc619752fabbdc4d78cf887cd0851") {
+            okxUrl = `${OKX_PRODUCT_URL_BASE}/uniswap-v4-x-layer-usdg-usdt-2500920355`;
+          }
+          if (!okxUrl && invId) {
+            const isV4 = /^0x[0-9a-f]{64}$/.test(poolLower) || /v4/i.test(p.dex_name || "");
+            const proto = isV4 ? "uniswap-v4" : "uniswap-v3";
+            const rawName = feeMetrics?.okxPoolName || `${sym0}-${sym1}`;
+            const slug = rawName
+              .toLowerCase()
+              .replace(/^w(?=[a-z])/, "")
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/^-|-$/g, "");
+            if (slug) okxUrl = `${OKX_PRODUCT_URL_BASE}/${proto}-x-layer-${slug}-${invId}`;
+          }
+          if (!okxUrl) return null;
+          return (
+            <a
+              className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/35 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/20 hover:text-white"
+              href={okxUrl}
+              target="_blank"
+              rel="noreferrer"
+              title="直达 OKX 官方池子页面（方便 99% 减仓、开新仓及移除旧仓）"
+            >
+              ↗ 打开 OKX
+            </a>
+          );
+        })()}
         <FlipButton
           positionId={p.id}
           currentFlip={!!p.pair_flip}
