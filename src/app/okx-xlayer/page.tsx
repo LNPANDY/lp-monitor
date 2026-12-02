@@ -168,16 +168,13 @@ function calcPoolPlan(
   const actualWidthTicks = tickUpper - tickLower;
   const widthPct = (Math.pow(1.0001, actualWidthTicks) - 1) * 100;
 
-  // 计算展示方向下界与上界价格，并除以 ERC-4626 股息包装乘数与 OKX 原股页面 1:1 对齐
+  // 直接使用链上实际池子代币价格（与 OKX 申购页 wXXXx 价格 1:1 一致，可直接复制粘贴）
   const rawPriceLow = Math.pow(1.0001, tickLower) * Math.pow(10, pool.dec0 - pool.dec1);
   const rawPriceHigh = Math.pow(1.0001, tickUpper) * Math.pow(10, pool.dec0 - pool.dec1);
-  const wrappedLow = pool.displayInverted ? 1 / rawPriceHigh : rawPriceLow;
-  const wrappedHigh = pool.displayInverted ? 1 / rawPriceLow : rawPriceHigh;
-  const mult = pool.wrapMultiplier > 0 ? pool.wrapMultiplier : 1;
-  const displayPriceLow = wrappedLow / mult;
-  const displayPriceHigh = wrappedHigh / mult;
+  const displayPriceLow = pool.displayInverted ? 1 / rawPriceHigh : rawPriceLow;
+  const displayPriceHigh = pool.displayInverted ? 1 / rawPriceLow : rawPriceHigh;
 
-  const pNow = pool.unwrappedDexPrice > 0 ? pool.unwrappedDexPrice : (pool.displayPrice > 0 ? pool.displayPrice : 1);
+  const pNow = pool.displayPrice > 0 ? pool.displayPrice : (pool.unwrappedDexPrice > 0 ? pool.unwrappedDexPrice : 1);
   const marginDownPct = Math.max(0, (1 - displayPriceLow / pNow) * 100);
   const marginUpPct = Math.max(0, (displayPriceHigh / pNow - 1) * 100);
 
@@ -999,7 +996,7 @@ export default function OkxXLayerPage() {
                                 ))}
                               </div>
                               <div className="mt-0.5 text-[10px] text-slate-400">
-                                DEX {fmtPrice(pool.unwrappedDexPrice || pool.displayPrice)} {pool.displayQuoteSymbol} · OKX {fmtUsd(pool.okxDailyUsd, 0)}/d · 占 {plan.mySharePct.toFixed(1)}%
+                                DEX {fmtPrice(pool.displayPrice || pool.unwrappedDexPrice)} {pool.displayQuoteSymbol} · OKX {fmtUsd(pool.okxDailyUsd, 0)}/d · 占 {plan.mySharePct.toFixed(1)}%
                               </div>
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono">
@@ -1187,18 +1184,18 @@ export default function OkxXLayerPage() {
 
                 {/* 精确下界 / 上界价格（带一键复制） */}
                 <div className="rounded-xl border border-white/10 bg-slate-950/70 p-3 space-y-2.5">
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-400">
                     <span>
-                      链上原股价：1 {activeSelected.pool.displayBaseSymbol.replace(/^w/, "")} ={" "}
+                      链上池价：1 {activeSelected.pool.displayBaseSymbol} ={" "}
                       <strong className="font-mono text-white">
-                        {fmtPrice(activeSelected.pool.unwrappedDexPrice || activeSelected.pool.displayPrice)}{" "}
+                        {fmtPrice(activeSelected.pool.displayPrice || activeSelected.pool.unwrappedDexPrice)}{" "}
                         {activeSelected.pool.displayQuoteSymbol}
                       </strong>
                     </span>
                     <span className="font-mono text-[10px]">
                       tick {activeSelected.pool.currentTick}
                       {Math.abs((activeSelected.pool.wrapMultiplier || 1) - 1) > 0.0005 &&
-                        ` · 乘数 ${activeSelected.pool.wrapMultiplier.toFixed(4)}`}
+                        ` · 原股 ${fmtPrice(activeSelected.pool.unwrappedDexPrice)} (×${activeSelected.pool.wrapMultiplier.toFixed(4)})`}
                     </span>
                   </div>
 
@@ -1291,7 +1288,7 @@ export default function OkxXLayerPage() {
                     <span className="font-mono text-slate-200">
                       [{activeSelected.plan.tickLower}, {activeSelected.plan.tickUpper}]
                     </span>{" "}
-                    · 跨度 {activeSelected.plan.widthTicks} ticks（价格已自动按原股乘数校准）
+                    · 跨度 {activeSelected.plan.widthTicks} ticks（与 OKX 申购页包装代币价格 1:1 一致，可直接复制）
                   </div>
                 </div>
 
