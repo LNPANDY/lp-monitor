@@ -22,7 +22,9 @@ import {
   XLAYER_RPCS,
   XLAYER_V3_FACTORY,
   XLAYER_V3_NPM,
+  XLAYER_V4_STATE_VIEW,
   type OkxXLayerPoolMeta,
+  type StrategyGroup,
 } from "./xlayer-catalog";
 
 const Q96 = 1n << 96n;
@@ -40,6 +42,11 @@ const V3_POOL_ABI = parseAbi([
   "function feeGrowthGlobal0X128() view returns (uint256)",
   "function feeGrowthGlobal1X128() view returns (uint256)",
   "function ticks(int24) view returns (uint128 liquidityGross, int128 liquidityNet, uint256 feeGrowthOutside0X128, uint256 feeGrowthOutside1X128, int56 tickCumulativeOutside, uint160 secondsPerLiquidityOutsideX128, uint32 secondsOutside, bool initialized)",
+]);
+
+const V4_STATE_VIEW_ABI = parseAbi([
+  "function getSlot0(bytes32 poolId) view returns (uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee)",
+  "function getLiquidity(bytes32 poolId) view returns (uint128 liquidity)",
 ]);
 
 const V3_FACTORY_ABI = parseAbi([
@@ -237,11 +244,23 @@ interface HistVolEntry {
   closesByDate: Record<string, number>;
 }
 
+interface OkxRemoteTokenLogo {
+  address: string;
+  symbol: string;
+}
+
 interface OkxRemotePoolInfo {
+  investmentId: number;
+  investmentName: string;
+  detailPath: string;
+  protocolName: string;
+  feeRate: string;
+  tagName: "RWA" | "币种";
   tvl: number;
   baseApyPct: number;
   bonusApyPct: number;
   totalApyPct: number;
+  tokens: OkxRemoteTokenLogo[];
 }
 
 interface CacheBox {
@@ -257,8 +276,9 @@ interface CacheBox {
   crypto1hFetchedAt: number;
   cryptoAdrMap: Record<string, number>;
   cryptoAdrFetchedAt: number;
-  okxEvent: { ok: boolean; byName: Record<string, OkxRemotePoolInfo> };
+  okxEvent: { ok: boolean; byName: Record<string, OkxRemotePoolInfo>; investments: OkxRemotePoolInfo[] };
   okxEventFetchedAt: number;
+  discoveredPools: Record<string, OkxXLayerPoolMeta>;
   yfLive: {
     quotes: Record<string, RealStockQuoteUsd>;
     macroFutures: MacroAssetPulse[];
@@ -297,14 +317,21 @@ function getCache(): CacheBox {
       crypto1hFetchedAt: 0,
       cryptoAdrMap: {},
       cryptoAdrFetchedAt: 0,
-      okxEvent: { ok: false, byName: {} },
+      okxEvent: { ok: false, byName: {}, investments: [] },
       okxEventFetchedAt: 0,
+      discoveredPools: {},
       yfLive: { quotes: {}, macroFutures: [] },
       yfLiveFetchedAt: 0,
       yfLiveInflight: null,
       yfHistMap: {},
       yfHistFetchedAt: 0,
     } as CacheBox;
+  }
+  if (!g[GLOBAL_KEY].discoveredPools) {
+    g[GLOBAL_KEY].discoveredPools = {};
+  }
+  if (!g[GLOBAL_KEY].okxEvent.investments) {
+    g[GLOBAL_KEY].okxEvent.investments = [];
   }
   return g[GLOBAL_KEY] as CacheBox;
 }
@@ -581,16 +608,25 @@ async function fetchCrypto7dAdr(): Promise<Record<string, number>> {
   return out;
 }
 
-/** 批量拉取 GeckoTerminal X Layer 全部 51 个池的真实 24h/6h 成交量与价格变化（仅 2 次 HTTP 请求，90s 缓存）。 */
-async function fetchGeckoTerminalXLayerPools(force = false): Promise<Record<string, GeckoPoolStat>> {
+/** 批量拉取 GeckoTerminal X Layer 全部活动池的真实 24h/6h 成交量与价格变化（仅 2 次 HTTP 请求，90s 缓存）。 */
+async function fetchGeckoTerminalXLayerPools(
+  force = false,
+  extraAddrs: string[] = []
+): Promise<Record<string, GeckoPoolStat>> {
   const cache = getCache();
   const now = Date.now();
-  if (!force && Object.keys(cache.geckoMap).length > 0 && now - cache.geckoFetchedAt < GT_TTL_MS) {
+  const allMissing = extraAddrs.some((a) => !cache.geckoMap[a.toLowerCase()]);
+  if (!force && !allMissing && Object.keys(cache.geckoMap).length > 0 && now - cache.geckoFetchedAt < GT_TTL_MS) {
     return cache.geckoMap;
   }
 
   const out: Record<string, GeckoPoolStat> = {};
-  const addrs = OKX_XLAYER_POOLS.map((p) => p.poolAddress.toLowerCase());
+  const addrs = Array.from(
+    new Set([
+      ...OKX_XLAYER_POOLS.map((p) => p.poolAddress.toLowerCase()),
+      ...extraAddrs.map((a) => a.toLowerCase()),
+    ])
+  );
   const batches: string[][] = [];
   for (let i = 0; i < addrs.length; i += 30) {
     batches.push(addrs.slice(i, i + 30));
@@ -641,7 +677,9 @@ async function fetchGeckoTerminalXLayerPools(force = false): Promise<Record<stri
 }
 
 /** 一次 Multicall3 读取所有 wXXXx (ERC-4626) 股息包装乘数 convertToAssets(1e18)（30 分钟缓存，singleflight 去重）。 */
-async function fetchWrappedRwaMultipliers(): Promise<Record<string, number>> {
+async function fetchWrappedRwaMultipliers(
+  pools: OkxXLayerPoolMeta[] = OKX_XLAYER_POOLS
+): Promise<Record<string, number>> {
   const cache = getCache();
   const now = Date.now();
   if (Object.keys(cache.multMap).length > 0 && now - cache.multFetchedAt < MULT_TTL_MS) {
@@ -651,7 +689,7 @@ async function fetchWrappedRwaMultipliers(): Promise<Record<string, number>> {
 
   const task = (async () => {
     const wrappedAddrs = new Set<string>();
-    for (const p of OKX_XLAYER_POOLS) {
+    for (const p of pools) {
       if (p.token0Symbol.startsWith("w")) wrappedAddrs.add(p.token0);
       if (p.token1Symbol.startsWith("w")) wrappedAddrs.add(p.token1);
     }
@@ -1065,6 +1103,7 @@ export function cleanRwaBaseKey(sym: string): string {
 async function fetchOkxEventMetrics(force = false): Promise<{
   ok: boolean;
   byName: Record<string, OkxRemotePoolInfo>;
+  investments: OkxRemotePoolInfo[];
 }> {
   const cache = getCache();
   const now = Date.now();
@@ -1073,6 +1112,7 @@ async function fetchOkxEventMetrics(force = false): Promise<{
   }
 
   const byName: Record<string, OkxRemotePoolInfo> = {};
+  const investments: OkxRemotePoolInfo[] = [];
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 9000);
   try {
@@ -1114,9 +1154,14 @@ async function fetchOkxEventMetrics(force = false): Promise<{
     for (const cat of displayList) {
       if (cat?.category !== "LIQUIDITY_POOL") continue;
       for (const tag of cat.tagList || []) {
+        const tagName: "RWA" | "币种" = tag?.tagName === "RWA" ? "RWA" : "币种";
         for (const inv of tag.investments || []) {
           const name = String(inv?.investmentName || "");
           if (!name) continue;
+          const investmentId = Number(inv?.investmentId || 0);
+          const detailPath = String(inv?.detailPath || "");
+          const protocolName = String(inv?.protocolName || "Uniswap V3");
+          const feeRate = String(inv?.feeRate ?? "");
           const tvl = Number(inv?.tvl || 0);
           const totalApy = Number(inv?.apy || 0) * 100;
           let baseApy = 0;
@@ -1125,13 +1170,38 @@ async function fetchOkxEventMetrics(force = false): Promise<{
             if (r?.type === 4 || r?.type === 1) baseApy += Number(r.rate || 0) * 100;
             if (r?.type === 6) bonusApy += Number(r.rate || 0) * 100;
           }
-          byName[name] = { tvl, baseApyPct: baseApy, bonusApyPct: bonusApy, totalApyPct: totalApy };
+          const tokens: OkxRemoteTokenLogo[] = [];
+          for (const logoItem of inv?.middleLogoList || []) {
+            const logoUrl = String(logoItem?.tokenLogo || "");
+            const m = logoUrl.match(/196-(0x[0-9a-fA-F]{40})/i);
+            if (m) {
+              tokens.push({
+                address: m[1].toLowerCase(),
+                symbol: String(logoItem?.tokenName || "").trim(),
+              });
+            }
+          }
+          const info: OkxRemotePoolInfo = {
+            investmentId,
+            investmentName: name,
+            detailPath,
+            protocolName,
+            feeRate,
+            tagName,
+            tvl,
+            baseApyPct: baseApy,
+            bonusApyPct: bonusApy,
+            totalApyPct: totalApy,
+            tokens,
+          };
+          byName[name] = info;
+          investments.push(info);
         }
       }
     }
-    const ok = Object.keys(byName).length > 5;
+    const ok = investments.length > 5;
     if (ok) {
-      cache.okxEvent = { ok: true, byName };
+      cache.okxEvent = { ok: true, byName, investments };
       cache.okxEventFetchedAt = now;
     }
     return cache.okxEvent;
@@ -1142,6 +1212,214 @@ async function fetchOkxEventMetrics(force = false): Promise<{
   }
 }
 
+const STABLE_SYMBOLS = new Set([
+  "USDG",
+  "USDT",
+  "USDT0",
+  "USDC",
+  "USDE",
+  "DAI",
+  "FDUSD",
+  "PYUSD",
+  "USDS",
+]);
+
+function isStableToken(addr: string, symbol: string): boolean {
+  const lower = addr.toLowerCase();
+  if (XLAYER_MAJOR_TOKENS[lower]?.isStable) return true;
+  return STABLE_SYMBOLS.has(symbol.toUpperCase());
+}
+
+function isMajorToken(addr: string, symbol: string): boolean {
+  const lower = addr.toLowerCase();
+  return Boolean(XLAYER_MAJOR_TOKENS[lower]) || isStableToken(lower, symbol);
+}
+
+async function fetchV4PoolIdFromProductPage(detailPath: string): Promise<string | null> {
+  if (!detailPath) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 9000);
+  try {
+    const res = await fetch(`${OKX_PRODUCT_URL_BASE}/${detailPath}`, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+      },
+      signal: ctrl.signal,
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const keyMatch = html.match(/investmentKey["\\']?\s*:\s*["\\']196-0x[0-9a-fA-F]{40}-(0x[0-9a-fA-F]{64})/i);
+    if (keyMatch) return keyMatch[1].toLowerCase();
+    const anyMatch = html.match(/0x[0-9a-fA-F]{64}/);
+    return anyMatch ? anyMatch[0].toLowerCase() : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 动态解析 OKX 活动页中未收录于静态目录的新增池（支持 Uniswap V3 与 Uniswap V4），并持久化缓存在内存中。 */
+async function resolveDiscoveredPools(investments: OkxRemotePoolInfo[]): Promise<OkxXLayerPoolMeta[]> {
+  if (!investments.length) return [];
+  const cache = getCache();
+  const knownIds = new Set(OKX_XLAYER_POOLS.map((p) => p.investmentId));
+  const knownNames = new Set(OKX_XLAYER_POOLS.map((p) => p.name));
+
+  const resolved: OkxXLayerPoolMeta[] = [];
+  const toResolve: OkxRemotePoolInfo[] = [];
+
+  for (const inv of investments) {
+    if (knownIds.has(inv.investmentId) || knownNames.has(inv.investmentName)) continue;
+    const cacheKey = String(inv.investmentId || inv.detailPath || inv.investmentName);
+    const cached = cache.discoveredPools[cacheKey];
+    if (cached) {
+      resolved.push({
+        ...cached,
+        okxDailyUsd:
+          inv.tvl > 0 ? Number(((inv.tvl * (inv.bonusApyPct / 100)) / 365).toFixed(2)) : cached.okxDailyUsd,
+      });
+    } else {
+      toResolve.push(inv);
+    }
+  }
+
+  if (!toResolve.length) return resolved;
+
+  const newlyResolved = await mapConcurrent(toResolve, 4, async (inv): Promise<OkxXLayerPoolMeta | null> => {
+    if (inv.tokens.length < 2) return null;
+    const sortedTokens = [...inv.tokens.slice(0, 2)].sort((a, b) =>
+      a.address.localeCompare(b.address)
+    );
+    const t0 = sortedTokens[0];
+    const t1 = sortedTokens[1];
+    const isV4 = inv.protocolName === "Uniswap V4" || inv.detailPath.startsWith("uniswap-v4-");
+
+    const parsedFeeRate = Number(inv.feeRate);
+    let fee = Number.isFinite(parsedFeeRate) && parsedFeeRate > 0 ? Math.round(parsedFeeRate * 1_000_000) : 0;
+
+    let poolAddress: string | null = null;
+    if (isV4) {
+      poolAddress = await fetchV4PoolIdFromProductPage(inv.detailPath);
+      if (!poolAddress) return null;
+    } else {
+      if (fee <= 0) fee = 500;
+    }
+
+    // 读取 token0/token1 decimals()（如果是 V3 同时调用 Factory.getPool）
+    let dec0 = XLAYER_MAJOR_TOKENS[t0.address]?.decimals ?? 18;
+    let dec1 = XLAYER_MAJOR_TOKENS[t1.address]?.decimals ?? 18;
+    try {
+      const contracts: any[] = [
+        { address: t0.address as Address, abi: ERC20_ABI, functionName: "decimals" },
+        { address: t1.address as Address, abi: ERC20_ABI, functionName: "decimals" },
+      ];
+      if (!isV4) {
+        contracts.push({
+          address: XLAYER_V3_FACTORY,
+          abi: V3_FACTORY_ABI,
+          functionName: "getPool",
+          args: [t0.address as Address, t1.address as Address, fee],
+        });
+      }
+      const mc = await xlayerClient.multicall({ contracts, allowFailure: true });
+      if (mc[0]?.status === "success") dec0 = Number(mc[0].result);
+      if (mc[1]?.status === "success") dec1 = Number(mc[1].result);
+      if (!isV4 && mc[2]?.status === "success") {
+        const addr = String(mc[2].result).toLowerCase();
+        if (addr !== "0x0000000000000000000000000000000000000000") {
+          poolAddress = addr;
+        }
+      }
+    } catch {}
+
+    if (!poolAddress) return null;
+
+    const sym0 = XLAYER_MAJOR_TOKENS[t0.address]?.symbol || t0.symbol || "T0";
+    const sym1 = XLAYER_MAJOR_TOKENS[t1.address]?.symbol || t1.symbol || "T1";
+    const stable0 = isStableToken(t0.address, sym0);
+    const stable1 = isStableToken(t1.address, sym1);
+    const isStablePair = stable0 && stable1;
+
+    const major0 = isMajorToken(t0.address, sym0);
+    const major1 = isMajorToken(t1.address, sym1);
+
+    if (fee <= 0) fee = isStablePair ? 100 : 500;
+
+    let tickWidthRule = 750;
+    let tickSpacing = fee === 100 ? 1 : fee === 500 ? 10 : fee === 3000 ? 60 : fee === 10000 ? 200 : 10;
+    let majorSide: "token0" | "token1" | "none" = "none";
+    let strategyGroup: StrategyGroup = "other";
+    let recommendedBiasPct = 50;
+    let auditNote = `自动发现 ${inv.protocolName} 池`;
+
+    if (isStablePair) {
+      tickWidthRule = 1;
+      tickSpacing = 1;
+      majorSide = "token0";
+      strategyGroup = "crypto247";
+      recommendedBiasPct = 50;
+      auditNote = `自动发现 ${inv.protocolName} 稳定币池：建议 1~10 ticks 极窄区间赚取手续费与补贴，无明显 IL 磨损`;
+    } else if (major0 !== major1) {
+      majorSide = major0 ? "token0" : "token1";
+      strategyGroup = inv.tagName === "RWA" ? "bias95" : "crypto247";
+      recommendedBiasPct = inv.tagName === "RWA" ? 95 : 50;
+      auditNote =
+        inv.tagName === "RWA"
+          ? `自动发现 ${inv.protocolName} RWA-主流币池，支持 95/5 偏置挂单`
+          : `自动发现 ${inv.protocolName} 币圈-主流币池，7×24 全天交易`;
+    } else if (inv.tagName === "RWA") {
+      majorSide = "none";
+      strategyGroup = "corr_rwa";
+      recommendedBiasPct = 50;
+      auditNote = `自动发现 ${inv.protocolName} RWA 配对池`;
+    } else {
+      majorSide = major0 ? "token0" : major1 ? "token1" : "none";
+      strategyGroup = "crypto247";
+      recommendedBiasPct = 50;
+      auditNote = `自动发现 ${inv.protocolName} 币种池`;
+    }
+
+    const okxDailyUsd =
+      inv.tvl > 0 ? Number(((inv.tvl * (inv.bonusApyPct / 100)) / 365).toFixed(2)) : 0;
+
+    const meta: OkxXLayerPoolMeta = {
+      investmentId: inv.investmentId,
+      name: inv.investmentName,
+      tag: inv.tagName,
+      poolAddress,
+      detailPath: inv.detailPath,
+      token0: t0.address,
+      token1: t1.address,
+      token0Symbol: sym0,
+      token1Symbol: sym1,
+      dec0,
+      dec1,
+      fee,
+      tickSpacing,
+      okxDailyUsd,
+      tickWidthRule,
+      majorSide,
+      strategyGroup,
+      recommendedBiasPct,
+      weekendActivePct: isStablePair ? 100 : null,
+      auditNote,
+      protocolName: inv.protocolName,
+      isStablePair,
+    };
+
+    const cacheKey = String(inv.investmentId || inv.detailPath || inv.investmentName);
+    cache.discoveredPools[cacheKey] = meta;
+    return meta;
+  });
+
+  for (const m of newlyResolved) {
+    if (m) resolved.push(m);
+  }
+  return resolved;
+}
+
 function decodeProtocolFeeShare(feeProtocol: number): number {
   const f0 = feeProtocol & 0x0f;
   const f1 = (feeProtocol >> 4) & 0x0f;
@@ -1150,29 +1428,41 @@ function decodeProtocolFeeShare(feeProtocol: number): number {
   return (p0 + p1) / 2;
 }
 
-/** 批量 Multicall3 读取全部 51 个 V3 池的 slot0 / liquidity / 双币余额（仅 3 次 RPC 调用，较逐个调用提速 ~8x）。 */
-async function readAllPoolsViaMulticall() {
-  const CHUNK_POOLS = 17; // 17 * 4 = 68 sub-calls per Multicall3
-  const out: Array<{
-    meta: OkxXLayerPoolMeta;
-    ok: boolean;
-    sqrtPriceX96: bigint;
-    currentTick: number;
-    feeProtocol: number;
-    liq: bigint;
-    price0In1: number;
-    bal0: number;
-    bal1: number;
-    effConc: number;
-  }> = [];
+function decodeV4ProtocolFeeShare(protocolFee: number): number {
+  if (!protocolFee) return 0;
+  const f0 = protocolFee & 0xfff;
+  const f1 = (protocolFee >> 12) & 0xfff;
+  return (f0 + f1) / 2 / 1_000_000;
+}
 
-  const chunks: OkxXLayerPoolMeta[][] = [];
-  for (let i = 0; i < OKX_XLAYER_POOLS.length; i += CHUNK_POOLS) {
-    chunks.push(OKX_XLAYER_POOLS.slice(i, i + CHUNK_POOLS));
+interface RawPoolRead {
+  meta: OkxXLayerPoolMeta;
+  isV4: boolean;
+  ok: boolean;
+  sqrtPriceX96: bigint;
+  currentTick: number;
+  feeProtocol: number;
+  v4LpFee: number;
+  liq: bigint;
+  price0In1: number;
+  bal0: number;
+  bal1: number;
+  effConc: number;
+}
+
+/** 批量 Multicall3 读取全部 V3 与 V4 池的 slot0 / liquidity / 双币余额。 */
+async function readAllPoolsViaMulticall(poolsMeta: OkxXLayerPoolMeta[]): Promise<RawPoolRead[]> {
+  const v3Pools = poolsMeta.filter((m) => m.protocolName !== "Uniswap V4");
+  const v4Pools = poolsMeta.filter((m) => m.protocolName === "Uniswap V4");
+
+  const CHUNK_POOLS = 17; // 17 * 4 = 68 sub-calls per Multicall3
+  const v3Chunks: OkxXLayerPoolMeta[][] = [];
+  for (let i = 0; i < v3Pools.length; i += CHUNK_POOLS) {
+    v3Chunks.push(v3Pools.slice(i, i + CHUNK_POOLS));
   }
 
-  const chunkResults = await Promise.all(
-    chunks.map(async (chunk) => {
+  const v3Promise = Promise.all(
+    v3Chunks.map(async (chunk): Promise<RawPoolRead[]> => {
       const contracts: any[] = [];
       for (const meta of chunk) {
         const pool = meta.poolAddress as Address;
@@ -1201,10 +1491,12 @@ async function readAllPoolsViaMulticall() {
           ) {
             return {
               meta,
+              isV4: false,
               ok: false,
               sqrtPriceX96: 0n,
               currentTick: 0,
               feeProtocol: 68,
+              v4LpFee: 0,
               liq: 0n,
               price0In1: 0,
               bal0: 0,
@@ -1228,10 +1520,12 @@ async function readAllPoolsViaMulticall() {
           const effConc = actualPoolRaw1 > 0 ? virtualFullRaw1 / actualPoolRaw1 : 0;
           return {
             meta,
+            isV4: false,
             ok: true,
             sqrtPriceX96,
             currentTick,
             feeProtocol,
+            v4LpFee: 0,
             liq,
             price0In1,
             bal0,
@@ -1242,10 +1536,12 @@ async function readAllPoolsViaMulticall() {
       } catch {
         return chunk.map((meta) => ({
           meta,
+          isV4: false,
           ok: false,
           sqrtPriceX96: 0n,
           currentTick: 0,
           feeProtocol: 68,
+          v4LpFee: 0,
           liq: 0n,
           price0In1: 0,
           bal0: 0,
@@ -1256,7 +1552,93 @@ async function readAllPoolsViaMulticall() {
     })
   );
 
-  for (const list of chunkResults) out.push(...list);
+  const v4Promise: Promise<RawPoolRead[]> = v4Pools.length
+    ? (async () => {
+        const contracts: any[] = [];
+        for (const meta of v4Pools) {
+          const poolId = meta.poolAddress as `0x${string}`;
+          contracts.push(
+            {
+              address: XLAYER_V4_STATE_VIEW,
+              abi: V4_STATE_VIEW_ABI,
+              functionName: "getSlot0",
+              args: [poolId],
+            },
+            {
+              address: XLAYER_V4_STATE_VIEW,
+              abi: V4_STATE_VIEW_ABI,
+              functionName: "getLiquidity",
+              args: [poolId],
+            }
+          );
+        }
+        try {
+          const mcRes = await xlayerClient.multicall({ contracts, allowFailure: true });
+          return v4Pools.map((meta, idx) => {
+            const rSlot0 = mcRes[idx * 2];
+            const rLiq = mcRes[idx * 2 + 1];
+            if (rSlot0?.status !== "success" || rLiq?.status !== "success") {
+              return {
+                meta,
+                isV4: true,
+                ok: false,
+                sqrtPriceX96: 0n,
+                currentTick: 0,
+                feeProtocol: 0,
+                v4LpFee: 0,
+                liq: 0n,
+                price0In1: 0,
+                bal0: 0,
+                bal1: 0,
+                effConc: 0,
+              };
+            }
+            const slot0 = rSlot0.result as readonly [bigint, number, number, number];
+            const liq = rLiq.result as bigint;
+            const sqrtPriceX96 = slot0[0];
+            const currentTick = Number(slot0[1]);
+            const feeProtocol = Number(slot0[2]);
+            const v4LpFee = Number(slot0[3]);
+            const S = Number(sqrtPriceX96) / Number(Q96);
+            const price0In1 = S * S * Math.pow(10, meta.dec0 - meta.dec1);
+            return {
+              meta,
+              isV4: true,
+              ok: true,
+              sqrtPriceX96,
+              currentTick,
+              feeProtocol,
+              v4LpFee,
+              liq,
+              price0In1,
+              bal0: 0,
+              bal1: 0,
+              effConc: 0, // computed in snapshot assembly using remote TVL
+            };
+          });
+        } catch {
+          return v4Pools.map((meta) => ({
+            meta,
+            isV4: true,
+            ok: false,
+            sqrtPriceX96: 0n,
+            currentTick: 0,
+            feeProtocol: 0,
+            v4LpFee: 0,
+            liq: 0n,
+            price0In1: 0,
+            bal0: 0,
+            bal1: 0,
+            effConc: 0,
+          }));
+        }
+      })()
+    : Promise.resolve([]);
+
+  const [v3Results, v4Results] = await Promise.all([v3Promise, v4Promise]);
+  const out: RawPoolRead[] = [];
+  for (const list of v3Results) out.push(...list);
+  out.push(...v4Results);
   return out;
 }
 
@@ -1280,20 +1662,33 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       crypto1h,
       cryptoAdr,
       okxRemote,
-      multMap,
       yfLive,
       yfHist,
-      geckoMap,
-      rawReads,
     ] = await Promise.all([
       fetchCrypto1hPulses(force),
       fetchCrypto7dAdr(),
       fetchOkxEventMetrics(force),
-      fetchWrappedRwaMultipliers(),
       fetchRealStockQuotesAndMacro(force),
       fetchYahooHistoricalVol(),
-      fetchGeckoTerminalXLayerPools(force),
-      readAllPoolsViaMulticall(),
+    ]);
+
+    const discoveredPools = await resolveDiscoveredPools(okxRemote.investments);
+    const allPoolsMeta: OkxXLayerPoolMeta[] = [
+      ...OKX_XLAYER_POOLS.map((m) => ({
+        ...m,
+        protocolName: okxRemote.byName[m.name]?.protocolName || m.protocolName || "Uniswap V3",
+        isStablePair: m.isStablePair ?? false,
+      })),
+      ...discoveredPools,
+    ];
+
+    const [multMap, geckoMap, rawReads] = await Promise.all([
+      fetchWrappedRwaMultipliers(allPoolsMeta),
+      fetchGeckoTerminalXLayerPools(
+        force,
+        discoveredPools.map((p) => p.poolAddress)
+      ),
+      readAllPoolsViaMulticall(allPoolsMeta),
     ]);
 
     const majorSpot: Record<string, number> = {
@@ -1498,9 +1893,18 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           ? Number(((remote.tvl * (remote.bonusApyPct / 100)) / 365).toFixed(2))
           : m.okxDailyUsd;
 
-      const depth8pctUsd = tvl > 0 && r.effConc > 0 ? tvl * (r.effConc / CONC_8PCT) : 0;
+      let effConc = r.effConc;
+      if (r.isV4 && r.ok && tvl > 0 && r.liq > 0n) {
+        const S = Number(r.sqrtPriceX96) / Number(Q96);
+        const virtualFullUsd = ((2 * Number(r.liq) * S) / Math.pow(10, m.dec1)) * (p1 || 1);
+        effConc = virtualFullUsd / tvl;
+      }
+
+      const depth8pctUsd = tvl > 0 && effConc > 0 ? tvl * (effConc / CONC_8PCT) : 0;
       const poolDailyLpFeeUsd = ((baseApyPct / 100) * tvl) / 365;
-      const protocolFeeShare = decodeProtocolFeeShare(r.feeProtocol);
+      const protocolFeeShare = r.isV4
+        ? decodeV4ProtocolFeeShare(r.feeProtocol)
+        : decodeProtocolFeeShare(r.feeProtocol);
 
       // GeckoTerminal 真实 24h/6h 成交量与净费
       const gt = geckoMap[m.poolAddress.toLowerCase()];
@@ -1508,7 +1912,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       const vol6hUsd = gt ? gt.vol6hUsd : null;
       const poolChg24hPct = gt ? gt.chg24hPct : null;
       const poolChg6hPct = gt ? gt.chg6hPct : null;
-      const feeRate = (m.fee || 500) / 1_000_000;
+      const effectiveFeePips = r.isV4 && r.v4LpFee > 0 ? r.v4LpFee : m.fee || 500;
+      const feeRate = effectiveFeePips / 1_000_000;
       const realDailyLpFeeUsd =
         vol24hUsd !== null ? Number((vol24hUsd * feeRate * (1 - protocolFeeShare)).toFixed(2)) : null;
       // 仅当 24h 真实全池日费 < $10 且 7d 标称 > max(4x, $25) 时才判定为「7d虚高/已缩量」，避免周日美股休市误伤 NVDA 等高活跃大池
@@ -1561,48 +1966,50 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       // 计算底层涨跌幅 & 配对级 ADR（股-指配对用两腿比价波动，纯币综合近 24h 与 7d 振幅）
       let underlyingChgPct: number | null = bq?.chgPct ?? null;
       let pair24hAmpPct: number | null = null;
-      let pairAdrPct: number | null = null;
+      let pairAdrPct: number | null = m.isStablePair ? 0.03 : null;
       let underlyingMaxAmp5dPct: number | null = null;
 
       const isQuoteStable = qq && !qq.ticker;
-      if (bq && isQuoteStable) {
-        if (bq.cryptoKey) {
-          pair24hAmpPct = crypto1h[bq.cryptoKey]?.amp24hPct ?? null;
-          const adr7 = cryptoAdr[bq.cryptoKey] ?? null;
-          if (pair24hAmpPct !== null && adr7 !== null) {
-            pairAdrPct = Number((0.45 * pair24hAmpPct + 0.55 * adr7).toFixed(2));
+      if (!m.isStablePair) {
+        if (bq && isQuoteStable) {
+          if (bq.cryptoKey) {
+            pair24hAmpPct = crypto1h[bq.cryptoKey]?.amp24hPct ?? null;
+            const adr7 = cryptoAdr[bq.cryptoKey] ?? null;
+            if (pair24hAmpPct !== null && adr7 !== null) {
+              pairAdrPct = Number((0.45 * pair24hAmpPct + 0.55 * adr7).toFixed(2));
+            } else {
+              pairAdrPct = adr7 ?? pair24hAmpPct;
+            }
+          } else if (bq.yfTicker && yfHist[bq.yfTicker]) {
+            pairAdrPct = yfHist[bq.yfTicker].adr5dPct;
+            underlyingMaxAmp5dPct = yfHist[bq.yfTicker].maxAmp5dPct;
+          }
+        } else if (bq && qq) {
+          const aHist = bq.yfTicker ? yfHist[bq.yfTicker] : undefined;
+          const bHist = qq.yfTicker ? yfHist[qq.yfTicker] : undefined;
+          if (aHist && bHist) {
+            const ratioStats = computePairRatioAdr(aHist, bHist);
+            pairAdrPct = ratioStats.ratioAdrPct;
+            underlyingMaxAmp5dPct = ratioStats.ratioMax5dPct;
           } else {
-            pairAdrPct = adr7 ?? pair24hAmpPct;
+            const adrA =
+              (bq.yfTicker ? yfHist[bq.yfTicker]?.adr5dPct : null) ??
+              (bq.cryptoKey ? cryptoAdr[bq.cryptoKey] : null) ??
+              0;
+            const adrB =
+              (qq.yfTicker ? yfHist[qq.yfTicker]?.adr5dPct : null) ??
+              (qq.cryptoKey ? cryptoAdr[qq.cryptoKey] : null) ??
+              0;
+            if (adrA > 0 && adrB > 0) {
+              pairAdrPct = Number(
+                Math.sqrt(Math.max(1, adrA * adrA + adrB * adrB - 0.9 * adrA * adrB)).toFixed(2)
+              );
+              underlyingMaxAmp5dPct = bq.yfTicker ? yfHist[bq.yfTicker]?.maxAmp5dPct ?? null : null;
+            }
           }
-        } else if (bq.yfTicker && yfHist[bq.yfTicker]) {
-          pairAdrPct = yfHist[bq.yfTicker].adr5dPct;
-          underlyingMaxAmp5dPct = yfHist[bq.yfTicker].maxAmp5dPct;
-        }
-      } else if (bq && qq) {
-        const aHist = bq.yfTicker ? yfHist[bq.yfTicker] : undefined;
-        const bHist = qq.yfTicker ? yfHist[qq.yfTicker] : undefined;
-        if (aHist && bHist) {
-          const ratioStats = computePairRatioAdr(aHist, bHist);
-          pairAdrPct = ratioStats.ratioAdrPct;
-          underlyingMaxAmp5dPct = ratioStats.ratioMax5dPct;
-        } else {
-          const adrA =
-            (bq.yfTicker ? yfHist[bq.yfTicker]?.adr5dPct : null) ??
-            (bq.cryptoKey ? cryptoAdr[bq.cryptoKey] : null) ??
-            0;
-          const adrB =
-            (qq.yfTicker ? yfHist[qq.yfTicker]?.adr5dPct : null) ??
-            (qq.cryptoKey ? cryptoAdr[qq.cryptoKey] : null) ??
-            0;
-          if (adrA > 0 && adrB > 0) {
-            pairAdrPct = Number(
-              Math.sqrt(Math.max(1, adrA * adrA + adrB * adrB - 0.9 * adrA * adrB)).toFixed(2)
-            );
-            underlyingMaxAmp5dPct = bq.yfTicker ? yfHist[bq.yfTicker]?.maxAmp5dPct ?? null : null;
+          if (bq.chgPct !== null && qq.chgPct !== null) {
+            underlyingChgPct = Number((bq.chgPct - qq.chgPct).toFixed(2));
           }
-        }
-        if (bq.chgPct !== null && qq.chgPct !== null) {
-          underlyingChgPct = Number((bq.chgPct - qq.chgPct).toFixed(2));
         }
       }
 
@@ -1619,10 +2026,13 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
 
       // 8.33% 区间安全倍数 & 年化 Milionis LVR IL 磨损估算（股市按 252 交易日、币圈按 365 天，含震荡回归系数 0.65）
       const rangeSafetyRatio =
-        pairAdrPct && pairAdrPct > 0 ? Number((8.33 / pairAdrPct).toFixed(2)) : null;
+        !m.isStablePair && pairAdrPct && pairAdrPct > 0
+          ? Number((8.33 / pairAdrPct).toFixed(2))
+          : null;
       const tradingDaysPerYear = marketKey === "CRYPTO" ? 365 : 252;
-      const estLvrDragAprPct =
-        pairAdrPct && pairAdrPct > 0
+      const estLvrDragAprPct = m.isStablePair
+        ? 0
+        : pairAdrPct && pairAdrPct > 0
           ? Number(
               Math.min(
                 350,
@@ -1672,7 +2082,9 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           riskFlags.push({ level: "warn", text: sessionInfo.label });
         }
       }
-      if (pairAdrPct !== null && pairAdrPct >= 6.5) {
+      if (m.isStablePair) {
+        riskFlags.push({ level: "ok", text: "稳定币 1-Tick 窄区间" });
+      } else if (pairAdrPct !== null && pairAdrPct >= 6.5) {
         riskFlags.push({ level: "warn", text: `高波动 ADR ${pairAdrPct.toFixed(1)}%` });
       } else if (pairAdrPct !== null && pairAdrPct <= 3.0) {
         riskFlags.push({ level: "ok", text: `低波 ADR ${pairAdrPct.toFixed(1)}%` });
@@ -1680,20 +2092,23 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       if (depth8pctUsd < 5000) {
         riskFlags.push({ level: "warn", text: "超浅池(仅小仓)" });
       }
-      if (r.effConc > 100) {
-        riskFlags.push({ level: "danger", text: `极度内卷 ${Math.round(r.effConc)}x` });
+      if (!m.isStablePair && effConc > 100) {
+        riskFlags.push({ level: "danger", text: `极度内卷 ${Math.round(effConc)}x` });
       }
 
       // 推荐资金：按 20% 自我稀释上限测算
+      const refDepthUsd = m.isStablePair
+        ? depth8pctUsd * (CONC_8PCT / 40002.5)
+        : depth8pctUsd;
       const recMaxUsd =
-        depth8pctUsd > 0
-          ? Math.max(500, Math.min(15000, Math.round((depth8pctUsd * 0.25) / 100) * 100))
+        refDepthUsd > 0
+          ? Math.max(500, Math.min(15000, Math.round((refDepthUsd * 0.25) / 100) * 100))
           : 1000;
-      const recMinUsd = Math.min(recMaxUsd, depth8pctUsd < 10000 ? 500 : 1000);
+      const recMinUsd = Math.min(recMaxUsd, refDepthUsd < 10000 ? 500 : 1000);
 
       // 综合实战评分 (0~100)：按参考仓位 $4,000（或池子舒适上限）测算真实净收益 + 波动安全 + 折溢价 + 容量
       const refCap = Math.min(5000, Math.max(2000, recMaxUsd));
-      const refShare = depth8pctUsd > 0 ? refCap / (depth8pctUsd + refCap) : 0;
+      const refShare = refDepthUsd > 0 ? refCap / (refDepthUsd + refCap) : 0;
       const effDailyLp = realDailyLpFeeUsd !== null ? realDailyLpFeeUsd : poolDailyLpFeeUsd;
       const refLpApr = refCap > 0 ? ((effDailyLp * refShare * 365) / refCap) * 100 : 0;
       const refOkxUncapped = refCap > 0 ? ((liveOkxDailyUsd * refShare * 365) / refCap) * 100 : 0;
@@ -1707,7 +2122,9 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       // 1) 真实净 APR 分 (0~45)
       score += Math.max(0, Math.min(45, (refNetApr + 30) * 0.28));
       // 2) 波动安全分 (0~22)
-      if (rangeSafetyRatio !== null) {
+      if (m.isStablePair) {
+        score += 22;
+      } else if (rangeSafetyRatio !== null) {
         score += Math.max(0, Math.min(22, (rangeSafetyRatio - 0.8) * 9.5));
       } else {
         score += 11;
@@ -1722,16 +2139,16 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       }
       // 4) OKX 封顶安全垫 & 可容纳深度分 (0~18)
       score += Math.min(10, (refOkxUncapped / 120) * 10);
-      score += Math.max(0, Math.min(8, (Math.log10(Math.max(1000, depth8pctUsd)) - 3.3) * 4));
+      score += Math.max(0, Math.min(8, (Math.log10(Math.max(1000, refDepthUsd)) - 3.3) * 4));
 
       // 硬扣分项
-      if (depth8pctUsd < 2000) score -= 22;
-      else if (depth8pctUsd < 6000) score -= 12;
+      if (refDepthUsd < 2000) score -= 22;
+      else if (refDepthUsd < 6000) score -= 12;
       if (isVolumeInflated7d) score -= 22;
       if (vol24hUsd !== null && vol24hUsd === 0) score -= 22;
       if (absSpread >= 2.0) score -= 18;
       if (futuresGapDanger) score -= 20;
-      if (r.effConc > 100) score -= 35;
+      if (!m.isStablePair && effConc > 100) score -= 35;
 
       const liveScore = Math.max(0, Math.min(100, Math.round(score)));
       const liveVerdict: PoolVerdict =
@@ -1775,7 +2192,7 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
         okxBonusApyPct: Number(bonusApyPct.toFixed(2)),
         okxTotalApyPct: Number(totalApyPct.toFixed(2)),
         activeLiquidity: r.liq.toString(),
-        effConc: Number(r.effConc.toFixed(2)),
+        effConc: Number(effConc.toFixed(2)),
         depth8pctUsd: Math.round(depth8pctUsd),
         poolDailyLpFeeUsd: Number(poolDailyLpFeeUsd.toFixed(2)),
         vol24hUsd: vol24hUsd !== null ? Math.round(vol24hUsd) : null,

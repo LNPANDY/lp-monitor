@@ -136,34 +136,42 @@ function calcPoolPlan(
   okxUncappedMode: boolean
 ): ComputedPlan {
   const ts = pool.tickSpacing || 10;
-  const widthTicks = Math.max(ts * 2, Math.round(widthTicksRaw / ts) * ts);
+  const isStable = Boolean(pool.isStablePair || pool.tickWidthRule <= 10);
+  const widthTicks = isStable
+    ? Math.max(ts, Math.round(widthTicksRaw / ts) * ts)
+    : Math.max(ts * 2, Math.round(widthTicksRaw / ts) * ts);
   const targetMajorPct = Math.min(97, Math.max(3, targetMajorPctRaw));
 
-  // 在「展示方向：1 非主流(RWA) = P 主流」下求解精确上界倍数 u = sqrt(P_high / P_now)
-  const r = Math.pow(1.0001, widthTicks / 2);
-  const b = targetMajorPct / 100;
-  const a = 1 - b;
-  const disc = Math.pow((b - a) * r, 2) + 4 * a * b * r;
-  const u = a > 1e-6 ? (-(b - a) * r + Math.sqrt(disc)) / (2 * a) : Math.sqrt(r);
-  const upTicksIdeal = Math.log(u * u) / Math.log(1.0001);
-  // 至少给上界留 1 个 tickSpacing，确保开仓瞬间在区间内
-  const upTicks = Math.min(widthTicks - ts, Math.max(ts, Math.round(upTicksIdeal / ts) * ts));
-  const downTicks = Math.max(ts, widthTicks - upTicks);
-
-  // 将展示方向的 upTicks / downTicks 映射回池子原始 token0/token1 的 tickLower / tickUpper
   const curAligned = Math.floor(pool.currentTick / ts) * ts;
   let tickLower: number;
   let tickUpper: number;
-  if (!pool.displayInverted) {
-    tickLower = curAligned - downTicks;
-    tickUpper = curAligned + upTicks;
-    if (tickUpper <= pool.currentTick) tickUpper += ts;
-    if (tickLower >= pool.currentTick) tickLower -= ts;
+  if (widthTicks <= ts) {
+    tickLower = curAligned;
+    tickUpper = curAligned + ts;
   } else {
-    tickLower = curAligned - upTicks;
-    tickUpper = curAligned + downTicks;
-    if (tickLower >= pool.currentTick) tickLower -= ts;
-    if (tickUpper <= pool.currentTick) tickUpper += ts;
+    // 在「展示方向：1 非主流(RWA) = P 主流」下求解精确上界倍数 u = sqrt(P_high / P_now)
+    const r = Math.pow(1.0001, widthTicks / 2);
+    const b = targetMajorPct / 100;
+    const a = 1 - b;
+    const disc = Math.pow((b - a) * r, 2) + 4 * a * b * r;
+    const u = a > 1e-6 ? (-(b - a) * r + Math.sqrt(disc)) / (2 * a) : Math.sqrt(r);
+    const upTicksIdeal = Math.log(u * u) / Math.log(1.0001);
+    // 至少给上界留 1 个 tickSpacing，确保开仓瞬间在区间内
+    const upTicks = Math.min(widthTicks - ts, Math.max(ts, Math.round(upTicksIdeal / ts) * ts));
+    const downTicks = Math.max(ts, widthTicks - upTicks);
+
+    // 将展示方向的 upTicks / downTicks 映射回池子原始 token0/token1 的 tickLower / tickUpper
+    if (!pool.displayInverted) {
+      tickLower = curAligned - downTicks;
+      tickUpper = curAligned + upTicks;
+      if (tickUpper <= pool.currentTick) tickUpper += ts;
+      if (tickLower >= pool.currentTick) tickLower -= ts;
+    } else {
+      tickLower = curAligned - upTicks;
+      tickUpper = curAligned + downTicks;
+      if (tickLower >= pool.currentTick) tickLower -= ts;
+      if (tickUpper <= pool.currentTick) tickUpper += ts;
+    }
   }
   const actualWidthTicks = tickUpper - tickLower;
   const widthPct = (Math.pow(1.0001, actualWidthTicks) - 1) * 100;
@@ -201,7 +209,9 @@ function calcPoolPlan(
     pool.depth8pctUsd > 0 ? pool.depth8pctUsd * (CONC_8PCT / userConcMult) : 0;
 
   const myShare = capitalUsd > 0 && depthAtWidthUsd >= 0 ? capitalUsd / (depthAtWidthUsd + capitalUsd) : 0;
-  const bonusEligible = actualWidthTicks > pool.tickWidthRule && widthPct >= 7.8;
+  const bonusEligible = isStable
+    ? actualWidthTicks >= pool.tickWidthRule
+    : actualWidthTicks > pool.tickWidthRule && widthPct >= 7.8;
 
   const usedReal24hFee = useReal24hVol && pool.realDailyLpFeeUsd !== null;
   const effectivePoolDailyLp = usedReal24hFee ? (pool.realDailyLpFeeUsd as number) : pool.poolDailyLpFeeUsd;
@@ -343,7 +353,7 @@ export default function OkxXLayerPage() {
     try {
       const fresh = await fetcher("/api/okx-xlayer/pools?force=1");
       await mutatePools(fresh, false);
-      toast.success("已刷新 X Layer 51 池链上深度、24h 真实成交量与跨市场行情");
+      toast.success(`已刷新 X Layer ${fresh?.totalPools ?? 52} 池链上深度、24h 真实成交量与跨市场行情`);
     } catch (e: any) {
       toast.error(e?.message || "刷新失败");
     } finally {
@@ -361,22 +371,29 @@ export default function OkxXLayerPage() {
   const computedRows = useMemo(() => {
     const pools = poolsResp?.pools || [];
     return pools.map((pool) => {
+      const isStable = Boolean(pool.isStablePair || pool.tickWidthRule <= 10);
+      const widthForPool =
+        isStable && presetMode !== "custom"
+          ? Math.max(pool.tickSpacing || 1, 1)
+          : effectiveWidthTicks;
       const bias =
-        presetMode === "bias95"
-          ? pool.majorSide !== "none"
-            ? 95
-            : 50
-          : presetMode === "bias88"
+        isStable && presetMode !== "custom"
+          ? 50
+          : presetMode === "bias95"
             ? pool.majorSide !== "none"
-              ? 88
+              ? 95
               : 50
-            : presetMode === "sym50"
-              ? 50
-              : customBiasPct;
+            : presetMode === "bias88"
+              ? pool.majorSide !== "none"
+                ? 88
+                : 50
+              : presetMode === "sym50"
+                ? 50
+                : customBiasPct;
       const plan = calcPoolPlan(
         pool,
         Math.max(100, capitalUsd || 0),
-        effectiveWidthTicks,
+        widthForPool,
         bias,
         useReal24hVol,
         okxUncappedMode
@@ -586,7 +603,7 @@ export default function OkxXLayerPage() {
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-lg font-bold text-white">OKX Boost X-Liquidity 作战台</h1>
               <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
-                X Layer · 51 个 V3 池全配置
+                X Layer · {poolsResp?.totalPools ?? 52} 个 V3/V4 池全配置
               </span>
               <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-300">
                 {countdownText}
@@ -606,7 +623,7 @@ export default function OkxXLayerPage() {
                   : "bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]"
               }`}
             >
-              🎯 池子雷达 & 95/5 计算器 ({poolsResp?.totalPools ?? 51})
+              🎯 池子雷达 & 95/5 计算器 ({poolsResp?.totalPools ?? 52})
             </button>
             <button
               onClick={() => setActiveTab("pnl")}
@@ -765,22 +782,36 @@ export default function OkxXLayerPage() {
                   <div className="flex flex-wrap items-end gap-3 border-t border-white/5 pt-2.5 w-full">
                     <div>
                       <label className="block text-[11px] text-slate-400">
-                        总宽度 (ticks，&gt;750 才享 OKX 补贴)
+                        总宽度 (ticks，RWA 需 &gt;750t / 稳定币支持 1t)
                       </label>
-                      <div className="mt-1 flex items-center gap-2">
+                      <div className="mt-1 flex items-center gap-1.5">
                         <input
                           type="number"
-                          min={20}
+                          min={1}
                           max={4000}
-                          step={10}
+                          step={1}
                           value={customWidthTicks}
-                          onChange={(e) => setCustomWidthTicks(Math.max(20, Number(e.target.value) || 20))}
-                          className="w-24 rounded-lg border border-white/15 bg-slate-950 px-2 py-1 font-mono text-xs text-white"
+                          onChange={(e) => setCustomWidthTicks(Math.max(1, Number(e.target.value) || 1))}
+                          className="w-20 rounded-lg border border-white/15 bg-slate-950 px-2 py-1 font-mono text-xs text-white"
                         />
+                        {[1, 10, 800].map((wt) => (
+                          <button
+                            key={wt}
+                            type="button"
+                            onClick={() => setCustomWidthTicks(wt)}
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] transition ${
+                              customWidthTicks === wt
+                                ? "bg-cyan-500/25 text-cyan-200 ring-1 ring-cyan-400/40"
+                                : "bg-white/[0.05] text-slate-400 hover:bg-white/[0.1] hover:text-white"
+                            }`}
+                          >
+                            {wt}t
+                          </button>
+                        ))}
                         <span className="font-mono text-[11px] text-slate-400">
                           ≈ {((Math.pow(1.0001, customWidthTicks) - 1) * 100).toFixed(2)}%
                         </span>
-                        {customWidthTicks <= 750 && (
+                        {customWidthTicks <= 750 && !activeSelected?.pool.isStablePair && (
                           <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
                             ≤750t 无 OKX 补贴
                           </span>
@@ -836,7 +867,7 @@ export default function OkxXLayerPage() {
                       ["bias95", "🔥 95/5 躺吃"],
                       ["crypto247", "💎 币圈 7×24"],
                       ["corr_rwa", "📈 股-指蓝海"],
-                      ["all", "全量 51 池"],
+                      ["all", `全量 ${poolsResp?.totalPools ?? 52} 池`],
                     ] as const
                   ).map(([k, label]) => (
                     <button
@@ -945,7 +976,7 @@ export default function OkxXLayerPage() {
                     {poolsLoading ? (
                       <tr>
                         <td colSpan={6} className="px-4 py-10 text-center text-slate-400">
-                          正在通过 Multicall3 批量读取 X Layer 51 池深度、GeckoTerminal 24h 成交量与跨市场行情...
+                          正在通过 Multicall3 批量读取 X Layer 池深度、GeckoTerminal 24h 成交量与跨市场行情...
                         </td>
                       </tr>
                     ) : filteredRows.length === 0 ? (
@@ -974,6 +1005,11 @@ export default function OkxXLayerPage() {
                             <td className="px-3 py-2.5">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-semibold text-white">{pool.name}</span>
+                                {pool.protocolName === "Uniswap V4" && (
+                                  <span className="rounded border border-fuchsia-500/40 bg-fuchsia-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-300">
+                                    V4
+                                  </span>
+                                )}
                                 <span
                                   className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${scoreCls}`}
                                   title={`综合实战评分 ${pool.liveScore}/100 (${pool.liveVerdict})`}
@@ -1018,24 +1054,35 @@ export default function OkxXLayerPage() {
                               )}
                               <div className="text-[10px] text-slate-400">
                                 {pool.pairAdrPct !== null
-                                  ? `ADR ${pool.pairAdrPct.toFixed(1)}%${pool.rangeSafetyRatio ? ` (${pool.rangeSafetyRatio.toFixed(1)}x)` : ""}`
+                                  ? `ADR ${pool.pairAdrPct.toFixed(2)}%${pool.rangeSafetyRatio ? ` (${pool.rangeSafetyRatio.toFixed(1)}x)` : ""}`
                                   : pool.realExtPrice !== null
                                     ? fmtPrice(pool.realExtPrice)
                                     : "—"}
                               </div>
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono">
-                              <div className="text-slate-200">{fmtUsd(plan.depthAtWidthUsd, 0)}</div>
+                              <div className="text-slate-200">
+                                {fmtUsd(plan.depthAtWidthUsd, 0)}
+                                {(pool.isStablePair || pool.tickWidthRule <= 10) && (
+                                  <span className="ml-1 text-[9.5px] text-cyan-300">
+                                    ({plan.widthTicks}t)
+                                  </span>
+                                )}
+                              </div>
                               <div
                                 className={`text-[10px] ${
-                                  pool.effConc <= 8
-                                    ? "text-emerald-300"
-                                    : pool.effConc >= 16
-                                      ? "text-rose-300"
-                                      : "text-amber-300"
+                                  pool.isStablePair
+                                    ? "text-cyan-300"
+                                    : pool.effConc <= 8
+                                      ? "text-emerald-300"
+                                      : pool.effConc >= 16
+                                        ? "text-rose-300"
+                                        : "text-amber-300"
                                 }`}
                               >
-                                集中 {pool.effConc.toFixed(1)}x
+                                {pool.isStablePair && plan.widthTicks === 1
+                                  ? "1-Tick深度"
+                                  : `集中 ${pool.effConc >= 100 ? Math.round(pool.effConc) : pool.effConc.toFixed(1)}x`}
                               </div>
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono text-[11px]">
@@ -1103,6 +1150,11 @@ export default function OkxXLayerPage() {
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <h2 className="text-base font-bold text-white">{activeSelected.pool.name}</h2>
+                      {activeSelected.pool.protocolName === "Uniswap V4" && (
+                        <span className="rounded border border-fuchsia-500/40 bg-fuchsia-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-300">
+                          V4
+                        </span>
+                      )}
                       <span
                         className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
                           VERDICT_BADGE[activeSelected.pool.liveVerdict] || VERDICT_BADGE["观望择机"]
@@ -1164,13 +1216,23 @@ export default function OkxXLayerPage() {
                   }`}
                 >
                   {activeSelected.plan.bonusEligible ? (
-                    <>
-                      ✅ <strong>满足 OKX 奖励门槛</strong>：总宽{" "}
-                      <span className="font-mono font-bold">
-                        {activeSelected.plan.widthTicks} ticks ({activeSelected.plan.widthPct.toFixed(2)}%)
-                      </span>{" "}
-                      &gt; 750 ticks，粘贴到 OKX 后请确认页面奖励徽章亮起。
-                    </>
+                    activeSelected.pool.isStablePair || activeSelected.pool.tickWidthRule <= 10 ? (
+                      <>
+                        ✅ <strong>满足稳定币窄区间奖励门槛</strong>：当前宽度{" "}
+                        <span className="font-mono font-bold">
+                          {activeSelected.plan.widthTicks} ticks ({activeSelected.plan.widthPct.toFixed(2)}%)
+                        </span>{" "}
+                        ，粘贴到 OKX 后请确认页面奖励徽章亮起。
+                      </>
+                    ) : (
+                      <>
+                        ✅ <strong>满足 OKX 奖励门槛</strong>：总宽{" "}
+                        <span className="font-mono font-bold">
+                          {activeSelected.plan.widthTicks} ticks ({activeSelected.plan.widthPct.toFixed(2)}%)
+                        </span>{" "}
+                        &gt; 750 ticks，粘贴到 OKX 后请确认页面奖励徽章亮起。
+                      </>
+                    )
                   ) : (
                     <>
                       ⚠️ <strong>未达 OKX 奖励门槛</strong>：当前仅{" "}
@@ -1319,7 +1381,13 @@ export default function OkxXLayerPage() {
                 {/* 流动性总量、真实 24h 成交量、净收益与边界 IL 测算 */}
                 <div className="rounded-xl border border-white/10 bg-slate-950/70 p-3 space-y-1.5 text-xs">
                   <div className="flex justify-between">
-                    <span className="text-slate-400">当前区间等价活跃流动性总量</span>
+                    <span className="text-slate-400">
+                      {activeSelected.pool.isStablePair && activeSelected.plan.widthTicks === 1
+                        ? "1-Tick深度 (0.01%)"
+                        : activeSelected.pool.isStablePair
+                          ? `${activeSelected.plan.widthTicks}-Tick深度`
+                          : "当前区间等价活跃流动性总量"}
+                    </span>
                     <span className="font-mono font-semibold text-white">
                       {fmtUsd(activeSelected.plan.depthAtWidthUsd, 0)} (集中 {activeSelected.pool.effConc}x)
                     </span>

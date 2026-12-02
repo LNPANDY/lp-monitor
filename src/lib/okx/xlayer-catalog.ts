@@ -16,6 +16,7 @@ export const XLAYER_RPCS = [
 
 export const XLAYER_V3_FACTORY = "0x4b2ab38dbf28d31d467aa8993f6c2585981d6804" as const;
 export const XLAYER_V3_NPM = "0x315e413a11ab0df498ef83873012430ca36638ae" as const;
+export const XLAYER_V4_STATE_VIEW = "0x76fd297e2d437cd7f76d50f01afe6160f86e9990" as const;
 export const XLAYER_EXPLORER_BASE = "https://www.oklink.com/zh-hans/x-layer";
 export const OKX_PRODUCT_URL_BASE = "https://web3.okx.com/zh-hans/earn/product";
 export const OKX_PHASE6_END_MS = Date.parse("2026-12-01T07:00:00.000Z"); // 2026-12-01 15:00 UTC+8
@@ -107,6 +108,8 @@ export interface OkxXLayerPoolMeta {
   recommendedBiasPct: number;
   weekendActivePct: number | null;
   auditNote: string;
+  protocolName?: string;
+  isStablePair?: boolean;
 }
 
 export const OKX_XLAYER_POOLS: OkxXLayerPoolMeta[] = [
