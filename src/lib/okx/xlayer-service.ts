@@ -26,6 +26,26 @@ import {
   type OkxXLayerPoolMeta,
   type StrategyGroup,
 } from "./xlayer-catalog";
+import {
+  assessPoolSteadiness,
+  computeDynamicCapitalApr,
+  computePairRatioVol30d,
+  fetchYahooVol30dMap,
+  type DynamicCapitalApr,
+  type SteadinessAssessment,
+} from "./vol-engine";
+import {
+  fetchV4StablePoolAudit,
+  type V4StablePoolAudit,
+} from "./stable-v4-audit";
+import {
+  evaluateMarketRegime,
+  fetchStockCalendarMap,
+  getUpcomingMacroEvents,
+  type MarketRegimeSummary,
+  type StockCalendarInfo,
+  type UpcomingMacroEvent,
+} from "@/lib/risk/market-regime";
 
 const Q96 = 1n << 96n;
 const Q128 = 1n << 128n;
@@ -181,6 +201,21 @@ export interface OkxLivePoolMetrics extends OkxXLayerPoolMeta {
   pair24hAmpPct: number | null;
   pairAdrPct: number | null;
   underlyingMaxAmp5dPct: number | null;
+  /** 30 日真实波动率指标（来自 vol-engine，修复 5 日短窗与限流缺数问题） */
+  annVol30dPct: number | null;
+  adr30dPct: number | null;
+  span30dPct: number | null;
+  maxDayRet30dPct: number | null;
+  ret5dPct: number | null;
+  ret30dPct: number | null;
+  /** 真稳健 / 伪稳健 / 高波动 分类诊断 */
+  steadiness: SteadinessAssessment;
+  /** 个股财报日 & 除息日安全窗 */
+  calendar: StockCalendarInfo | null;
+  /** 按当前用户输入本金计算的动态稀释无封顶实算 APR */
+  dynamicCapitalApr: DynamicCapitalApr;
+  /** Uniswap V4 稳定币池专项审计（三角脱锚归因 + 逐 Tick 深度墙 + 1/5/10-Tick APR） */
+  stableV4Audit: V4StablePoolAudit | null;
   /** 8.33% 最小宽度能容纳多少个日均振幅（越大越稳） */
   rangeSafetyRatio: number | null;
   /** 基于 Parkinson 波动率与 Milionis LVR 模型测算的 8.33% 对称区间年化 IL 磨损基准 (%) */
@@ -190,7 +225,7 @@ export interface OkxLivePoolMetrics extends OkxXLayerPoolMeta {
   marketSessionLabel: string;
   /** 动态风控与机会标签 */
   riskFlags: PoolRiskFlag[];
-  /** 综合实战推荐评分（0~100，基于 24h 实收净费 + OKX 封顶 + IL 风险 + 折溢价 + 交易时段） */
+  /** 综合实战推荐评分（0~100，联动 30d 真稳健 + 财报/除息 + 跨资产护栏 + 投入本金动态稀释） */
   liveScore: number;
   liveVerdict: PoolVerdict;
   /** 推荐起手 & 舒适资金上限（USD，按 20% 自我稀释上限测算） */
@@ -203,6 +238,7 @@ export interface OkxPoolsSnapshotResponse {
   updatedAt: string;
   phase6EndMs: number;
   totalPools: number;
+  capitalUsd: number;
   okxSynced: boolean;
   geckoSynced: boolean;
   realQuotesCount: number;
@@ -210,6 +246,8 @@ export interface OkxPoolsSnapshotResponse {
   tokenPricesUsd: Record<string, number>;
   macroPulse: MacroAssetPulse[];
   marketSessions: Record<"US" | "HK" | "EU" | "CRYPTO", MarketSessionInfo>;
+  marketRegime: MarketRegimeSummary;
+  upcomingMacroEvents: UpcomingMacroEvent[];
   pools: OkxLivePoolMetrics[];
 }
 
@@ -1642,34 +1680,50 @@ async function readAllPoolsViaMulticall(poolsMeta: OkxXLayerPoolMeta[]): Promise
   return out;
 }
 
-/** 实时拉取全部 51 个 OKX X-Liquidity V3 池的链上数据、真实 24h 成交量、宏观波动率与动态推荐评分。 */
+/** 实时拉取全部 OKX X-Liquidity V3/V4 池的链上数据、30日真实波动率、财报/除息日历、稳定币V4审计、跨资产护栏与动态本金推荐评分。 */
 export async function fetchOkxXLayerPoolsSnapshot(opts?: {
   force?: boolean;
+  forceRefresh?: boolean;
+  capitalUsd?: number;
 }): Promise<OkxPoolsSnapshotResponse> {
   const cache = getCache();
   const now = Date.now();
-  if (!opts?.force && cache.snapshot && now - cache.fetchedAt < CACHE_TTL_MS) {
-    return cache.snapshot;
+  const force = Boolean(opts?.force || opts?.forceRefresh);
+  const capitalUsd = Math.max(100, Math.round(Number(opts?.capitalUsd) || 2000));
+
+  if (!force && cache.snapshot && now - cache.fetchedAt < CACHE_TTL_MS) {
+    if (cache.snapshot.capitalUsd === capitalUsd) {
+      return cache.snapshot;
+    }
+    // 缓存有效但用户本金不同：0ms 重算动态稀释与 V4 稳定币 1/5/10-Tick APR，不重打链上 RPC
+    return repriceSnapshotForCapital(cache.snapshot, capitalUsd);
   }
   // Singleflight：并发请求复用同一个进行中的 Promise，避免对 VPS 与外部 API 造成重复突刺
-  if (!opts?.force && cache.inflight) {
-    return cache.inflight;
+  if (!force && cache.inflight) {
+    const baseSnap = await cache.inflight;
+    return baseSnap.capitalUsd === capitalUsd
+      ? baseSnap
+      : repriceSnapshotForCapital(baseSnap, capitalUsd);
   }
 
   const run = (async (): Promise<OkxPoolsSnapshotResponse> => {
-    const force = Boolean(opts?.force);
+    const uniqueStockTickers = Array.from(
+      new Set(Object.values(RWA_YAHOO_TICKERS).map((x) => x.ticker))
+    );
     const [
       crypto1h,
       cryptoAdr,
       okxRemote,
       yfLive,
-      yfHist,
+      yfVol30d,
+      stockCalMap,
     ] = await Promise.all([
       fetchCrypto1hPulses(force),
       fetchCrypto7dAdr(),
       fetchOkxEventMetrics(force),
       fetchRealStockQuotesAndMacro(force),
-      fetchYahooHistoricalVol(),
+      fetchYahooVol30dMap(force),
+      fetchStockCalendarMap(uniqueStockTickers).catch(() => ({} as Record<string, StockCalendarInfo>)),
     ]);
 
     const discoveredPools = await resolveDiscoveredPools(okxRemote.investments);
@@ -1682,14 +1736,36 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       ...discoveredPools,
     ];
 
-    const [multMap, geckoMap, rawReads] = await Promise.all([
+    const v4StableMetas = allPoolsMeta.filter(
+      (m) => m.protocolName === "Uniswap V4" && m.isStablePair && m.poolAddress.length === 66
+    );
+
+    const [multMap, geckoMap, rawReads, v4AuditEntries] = await Promise.all([
       fetchWrappedRwaMultipliers(allPoolsMeta),
       fetchGeckoTerminalXLayerPools(
         force,
         discoveredPools.map((p) => p.poolAddress)
       ),
       readAllPoolsViaMulticall(allPoolsMeta),
+      Promise.all(
+        v4StableMetas.map(async (m) => {
+          const remote = okxRemote.byName[m.name];
+          const liveDaily =
+            remote && remote.tvl > 0
+              ? Number(((remote.tvl * (remote.bonusApyPct / 100)) / 365).toFixed(2))
+              : m.okxDailyUsd;
+          const audit = await fetchV4StablePoolAudit({
+            poolId: m.poolAddress as `0x${string}`,
+            okxDailyUsd: liveDaily,
+            capitalUsd,
+            token0Symbol: m.token0Symbol,
+            token1Symbol: m.token1Symbol,
+          }).catch(() => null);
+          return [m.poolAddress.toLowerCase(), audit] as const;
+        })
+      ),
     ]);
+    const stableAuditMap: Record<string, V4StablePoolAudit | null> = Object.fromEntries(v4AuditEntries);
 
     const majorSpot: Record<string, number> = {
       USDG: 1,
@@ -1754,9 +1830,11 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
 
     const macroFuturesWithAdr: MacroAssetPulse[] = yfLive.macroFutures.map((mf) => ({
       ...mf,
-      adrPct: yfHist[mf.symbol]?.adr5dPct ?? mf.adrPct,
+      adrPct: yfVol30d[mf.symbol]?.adr5dPct ?? mf.adrPct,
     }));
     const macroPulse: MacroAssetPulse[] = [...cryptoPulseList, ...macroFuturesWithAdr];
+    const upcomingMacroEvents = getUpcomingMacroEvents(168);
+    const marketRegime = evaluateMarketRegime(macroPulse, upcomingMacroEvents);
 
     const futBySym: Record<string, MacroAssetPulse> = {};
     for (const m of macroFuturesWithAdr) futBySym[m.symbol] = m;
@@ -1963,16 +2041,35 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
         realQuotesCount++;
       }
 
-      // 计算底层涨跌幅 & 配对级 ADR（股-指配对用两腿比价波动，纯币综合近 24h 与 7d 振幅）
+      // 计算底层涨跌幅 & 30 日真实波动率（含配对级比价、黄金 GC=F 30 日序列、纯币 24h+7d 振幅）
       let underlyingChgPct: number | null = bq?.chgPct ?? null;
       let pair24hAmpPct: number | null = null;
       let pairAdrPct: number | null = m.isStablePair ? 0.03 : null;
       let underlyingMaxAmp5dPct: number | null = null;
+      let annVol30dPct: number | null = m.isStablePair ? 0.3 : null;
+      let adr30dPct: number | null = m.isStablePair ? 0.03 : null;
+      let span30dPct: number | null = m.isStablePair ? 0.25 : null;
+      let maxDayRet30dPct: number | null = m.isStablePair ? 0.1 : null;
+      let ret5dPct: number | null = m.isStablePair ? 0 : null;
+      let ret30dPct: number | null = m.isStablePair ? 0 : null;
 
       const isQuoteStable = qq && !qq.ticker;
       if (!m.isStablePair) {
         if (bq && isQuoteStable) {
-          if (bq.cryptoKey) {
+          if (bq.yfTicker && yfVol30d[bq.yfTicker]) {
+            const v30 = yfVol30d[bq.yfTicker];
+            pairAdrPct = v30.adr5dPct ?? v30.adr30dPct;
+            underlyingMaxAmp5dPct = v30.maxAmp5dPct;
+            annVol30dPct = v30.annVol30dPct;
+            adr30dPct = v30.adr30dPct;
+            span30dPct = v30.span30dPct;
+            maxDayRet30dPct = v30.maxDayRet30dPct;
+            ret5dPct = v30.ret5dPct;
+            ret30dPct = v30.ret30dPct;
+            if (bq.cryptoKey) {
+              pair24hAmpPct = crypto1h[bq.cryptoKey]?.amp24hPct ?? null;
+            }
+          } else if (bq.cryptoKey) {
             pair24hAmpPct = crypto1h[bq.cryptoKey]?.amp24hPct ?? null;
             const adr7 = cryptoAdr[bq.cryptoKey] ?? null;
             if (pair24hAmpPct !== null && adr7 !== null) {
@@ -1980,31 +2077,42 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
             } else {
               pairAdrPct = adr7 ?? pair24hAmpPct;
             }
-          } else if (bq.yfTicker && yfHist[bq.yfTicker]) {
-            pairAdrPct = yfHist[bq.yfTicker].adr5dPct;
-            underlyingMaxAmp5dPct = yfHist[bq.yfTicker].maxAmp5dPct;
+            adr30dPct = pairAdrPct;
+            if (pairAdrPct !== null) {
+              // 7×24 加密按 Parkinson 估算年化波动
+              annVol30dPct = Number(((pairAdrPct / 1.665) * Math.sqrt(365)).toFixed(1));
+            }
           }
         } else if (bq && qq) {
-          const aHist = bq.yfTicker ? yfHist[bq.yfTicker] : undefined;
-          const bHist = qq.yfTicker ? yfHist[qq.yfTicker] : undefined;
+          const aHist = bq.yfTicker ? yfVol30d[bq.yfTicker] : undefined;
+          const bHist = qq.yfTicker ? yfVol30d[qq.yfTicker] : undefined;
           if (aHist && bHist) {
-            const ratioStats = computePairRatioAdr(aHist, bHist);
-            pairAdrPct = ratioStats.ratioAdrPct;
+            const ratioStats = computePairRatioVol30d(aHist, bHist);
+            pairAdrPct = ratioStats.ratioAdr5dPct;
             underlyingMaxAmp5dPct = ratioStats.ratioMax5dPct;
+            annVol30dPct = ratioStats.ratioAnnVol30dPct;
+            adr30dPct = ratioStats.ratioAdr5dPct;
+            span30dPct = ratioStats.ratioSpan30dPct;
+            maxDayRet30dPct = ratioStats.ratioMaxDayRet30dPct;
+            ret5dPct = ratioStats.ratioRet5dPct;
+            ret30dPct = ratioStats.ratioRet30dPct;
           } else {
             const adrA =
-              (bq.yfTicker ? yfHist[bq.yfTicker]?.adr5dPct : null) ??
+              (bq.yfTicker ? yfVol30d[bq.yfTicker]?.adr5dPct : null) ??
               (bq.cryptoKey ? cryptoAdr[bq.cryptoKey] : null) ??
               0;
             const adrB =
-              (qq.yfTicker ? yfHist[qq.yfTicker]?.adr5dPct : null) ??
+              (qq.yfTicker ? yfVol30d[qq.yfTicker]?.adr5dPct : null) ??
               (qq.cryptoKey ? cryptoAdr[qq.cryptoKey] : null) ??
               0;
             if (adrA > 0 && adrB > 0) {
               pairAdrPct = Number(
                 Math.sqrt(Math.max(1, adrA * adrA + adrB * adrB - 0.9 * adrA * adrB)).toFixed(2)
               );
-              underlyingMaxAmp5dPct = bq.yfTicker ? yfHist[bq.yfTicker]?.maxAmp5dPct ?? null : null;
+              adr30dPct = pairAdrPct;
+              underlyingMaxAmp5dPct = bq.yfTicker ? yfVol30d[bq.yfTicker]?.maxAmp5dPct ?? null : null;
+              annVol30dPct = bq.yfTicker ? yfVol30d[bq.yfTicker]?.annVol30dPct ?? null : null;
+              span30dPct = bq.yfTicker ? yfVol30d[bq.yfTicker]?.span30dPct ?? null : null;
             }
           }
           if (bq.chgPct !== null && qq.chgPct !== null) {
@@ -2045,6 +2153,28 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
             )
           : null;
 
+      // 1) 真稳健 / 伪稳健 / 高波动 30 日诊断（PAXGy 归入非加密商品口径以准确识别“伪稳健”）
+      const steadinessMarket: "US" | "HK" | "EU" | "CRYPTO" =
+        bq?.yfTicker === "GC=F" ? "US" : marketKey;
+      const steadiness = assessPoolSteadiness({
+        isStablePair: m.isStablePair,
+        market: steadinessMarket,
+        annVol30dPct,
+        adr30dPct,
+        span30dPct,
+        maxDayRet30dPct,
+        ret5dPct,
+        spreadPct: spreadVsExtPct ?? spreadVsRegularPct,
+        depth8pctUsd,
+      });
+
+      // 2) 个股财报日 & 除息日日历
+      const calendar: StockCalendarInfo | null =
+        bq?.yfTicker && stockCalMap[bq.yfTicker] ? stockCalMap[bq.yfTicker] : null;
+
+      // 3) V4 稳定币专项审计（如有）
+      const stableV4Audit = stableAuditMap[m.poolAddress.toLowerCase()] ?? null;
+
       // 构建动态风控与机会标签
       const riskFlags: PoolRiskFlag[] = [];
       let futuresGapDanger = false;
@@ -2068,6 +2198,34 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           riskFlags.push({ level: "warn", text: `链上折价 ${spreadVsExtPct.toFixed(1)}%` });
         }
       }
+
+      // 30 日稳健度标签 + 财报/除息标签
+      for (const sf of steadiness.flags) {
+        riskFlags.push({ level: sf.level, text: sf.text });
+      }
+      if (calendar?.badge) {
+        riskFlags.push({ level: calendar.level, text: calendar.badge });
+      }
+
+      // 跨资产宏观护栏标签
+      const isVolatileCryptoPool =
+        !m.isStablePair && (marketKey === "CRYPTO" && bq?.yfTicker !== "GC=F");
+      if (marketRegime.blockNewCryptoLp && isVolatileCryptoPool) {
+        riskFlags.push({
+          level: "danger",
+          text:
+            marketRegime.regime === "CRYPTO_ISOLATED_CRASH"
+              ? "加密危机·暂缓开仓"
+              : "宏观高压·慎开币池",
+        });
+      } else if (
+        marketRegime.regime === "CRYPTO_ISOLATED_CRASH" &&
+        marketRegime.rwaDecoupledSafe &&
+        steadiness.tier === "ROCK_SOLID"
+      ) {
+        riskFlags.push({ level: "ok", text: "与加密解耦·避险首选" });
+      }
+
       if (sessionInfo.state === "CLOSED_SAFE" && marketKey !== "CRYPTO") {
         if (spreadVsExtPct === null || Math.abs(spreadVsExtPct) < 0.8) {
           riskFlags.push({ level: "ok", text: sessionInfo.label });
@@ -2082,23 +2240,30 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           riskFlags.push({ level: "warn", text: sessionInfo.label });
         }
       }
+
       if (m.isStablePair) {
-        riskFlags.push({ level: "ok", text: "稳定币 1-Tick 窄区间" });
-      } else if (pairAdrPct !== null && pairAdrPct >= 6.5) {
+        if (stableV4Audit && stableV4Audit.riskFlags.length > 0) {
+          for (const rf of stableV4Audit.riskFlags) {
+            riskFlags.push({ level: rf.level, text: rf.text });
+          }
+        } else {
+          riskFlags.push({ level: "ok", text: "稳定币窄区间" });
+        }
+      } else if (pairAdrPct !== null && pairAdrPct >= 6.5 && steadiness.tier !== "HIGH_VOL") {
         riskFlags.push({ level: "warn", text: `高波动 ADR ${pairAdrPct.toFixed(1)}%` });
-      } else if (pairAdrPct !== null && pairAdrPct <= 3.0) {
-        riskFlags.push({ level: "ok", text: `低波 ADR ${pairAdrPct.toFixed(1)}%` });
       }
-      if (depth8pctUsd < 5000) {
+      if (!m.isStablePair && depth8pctUsd < 5000) {
         riskFlags.push({ level: "warn", text: "超浅池(仅小仓)" });
       }
       if (!m.isStablePair && effConc > 100) {
         riskFlags.push({ level: "danger", text: `极度内卷 ${Math.round(effConc)}x` });
       }
 
-      // 推荐资金：按 20% 自我稀释上限测算
+      // 推荐资金：按 20%~25% 自我稀释上限测算
       const refDepthUsd = m.isStablePair
-        ? depth8pctUsd * (CONC_8PCT / 40002.5)
+        ? stableV4Audit
+          ? stableV4Audit.depth1bpUsd * 10
+          : depth8pctUsd * (CONC_8PCT / 40002.5)
         : depth8pctUsd;
       const recMaxUsd =
         refDepthUsd > 0
@@ -2106,51 +2271,87 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           : 1000;
       const recMinUsd = Math.min(recMaxUsd, refDepthUsd < 10000 ? 500 : 1000);
 
-      // 综合实战评分 (0~100)：按参考仓位 $4,000（或池子舒适上限）测算真实净收益 + 波动安全 + 折溢价 + 容量
-      const refCap = Math.min(5000, Math.max(2000, recMaxUsd));
-      const refShare = refDepthUsd > 0 ? refCap / (refDepthUsd + refCap) : 0;
+      // 按当前用户输入本金计算动态稀释（OKX 补贴实测不封顶）
       const effDailyLp = realDailyLpFeeUsd !== null ? realDailyLpFeeUsd : poolDailyLpFeeUsd;
-      const refLpApr = refCap > 0 ? ((effDailyLp * refShare * 365) / refCap) * 100 : 0;
-      const refOkxUncapped = refCap > 0 ? ((liveOkxDailyUsd * refShare * 365) / refCap) * 100 : 0;
-      const refOkxCapped = Math.min(100, refOkxUncapped);
-      const refGrossApr = refLpApr + refOkxCapped;
       const biasIlFactor = m.majorSide !== "none" && m.recommendedBiasPct >= 88 ? 0.5 : 1.0;
-      const estIlDrag = (estLvrDragAprPct ?? 50) * biasIlFactor;
-      const refNetApr = refGrossApr - estIlDrag;
+      const dynamicCapitalApr = computeDynamicCapitalApr({
+        capitalUsd,
+        refDepthUsd,
+        dailyLpFeeUsd: effDailyLp,
+        dailyOkxUsd: liveOkxDailyUsd,
+        estLvrDragAprPct: estLvrDragAprPct ?? 50,
+        biasIlFactor,
+        isStablePair: m.isStablePair,
+      });
 
-      let score = 0;
-      // 1) 真实净 APR 分 (0~45)
-      score += Math.max(0, Math.min(45, (refNetApr + 30) * 0.28));
-      // 2) 波动安全分 (0~22)
-      if (m.isStablePair) {
-        score += 22;
-      } else if (rangeSafetyRatio !== null) {
-        score += Math.max(0, Math.min(22, (rangeSafetyRatio - 0.8) * 9.5));
+      if (!m.isStablePair && dynamicCapitalApr.capacityStatus === "OVERSIZED") {
+        riskFlags.push({
+          level: "warn",
+          text: `本金稀释过重 (${dynamicCapitalApr.dilutionPct.toFixed(0)}%)`,
+        });
+      }
+
+      // 综合实战评分 (0~100)：联动动态本金净收益(不封顶) + 30日真稳健 + 财报/除息 + 跨资产护栏 + V4稳定币真实审计
+      let liveScore: number;
+      if (m.isStablePair && stableV4Audit) {
+        liveScore = stableV4Audit.realisticScore;
       } else {
-        score += 11;
-      }
-      // 3) 折溢价贴合 + 交易时段分 (0~15)
-      const absSpread = spreadVsExtPct !== null ? Math.abs(spreadVsExtPct) : 0.3;
-      score += Math.max(0, 10 - absSpread * 5);
-      if (sessionInfo.state === "CLOSED_SAFE" && marketKey !== "CRYPTO" && absSpread < 0.8) {
-        score += 5;
-      } else if (marketKey === "CRYPTO") {
-        score += 3;
-      }
-      // 4) OKX 封顶安全垫 & 可容纳深度分 (0~18)
-      score += Math.min(10, (refOkxUncapped / 120) * 10);
-      score += Math.max(0, Math.min(8, (Math.log10(Math.max(1000, refDepthUsd)) - 3.3) * 4));
+        let score = 0;
+        // 1) 动态本金真实净 APR 分 (0~40)
+        score += Math.max(0, Math.min(40, (dynamicCapitalApr.netAprPct + 25) * 0.26));
+        // 2) 波动安全 + 30 日真/伪稳健修正 (0~22 + steadiness.scoreDelta)
+        if (m.isStablePair) {
+          score += 22;
+        } else if (rangeSafetyRatio !== null) {
+          score += Math.max(0, Math.min(22, (rangeSafetyRatio - 0.8) * 8.5));
+        } else {
+          score += 10;
+        }
+        score += steadiness.scoreDelta;
+        // 3) 折溢价贴合 + 交易时段分 (0~15)
+        const absSpread = spreadVsExtPct !== null ? Math.abs(spreadVsExtPct) : 0.3;
+        score += Math.max(0, 10 - absSpread * 5);
+        if (sessionInfo.state === "CLOSED_SAFE" && marketKey !== "CRYPTO" && absSpread < 0.8) {
+          score += 5;
+        } else if (marketKey === "CRYPTO") {
+          score += 2;
+        }
+        // 4) OKX 激励厚度 & 可容纳深度分 (0~18)
+        score += Math.min(10, (dynamicCapitalApr.okxBonusAprPct / 120) * 10);
+        score += Math.max(0, Math.min(8, (Math.log10(Math.max(1000, refDepthUsd)) - 3.3) * 4));
 
-      // 硬扣分项
-      if (refDepthUsd < 2000) score -= 22;
-      else if (refDepthUsd < 6000) score -= 12;
-      if (isVolumeInflated7d) score -= 22;
-      if (vol24hUsd !== null && vol24hUsd === 0) score -= 22;
-      if (absSpread >= 2.0) score -= 18;
-      if (futuresGapDanger) score -= 20;
-      if (!m.isStablePair && effConc > 100) score -= 35;
+        // 5) 个股财报 / 除息事件调节
+        if (calendar?.level === "danger") score -= 18;
+        else if (calendar?.level === "warn") score -= 8;
+        else if (calendar?.badge === "刚除息安全期") score += 3;
 
-      const liveScore = Math.max(0, Math.min(100, Math.round(score)));
+        // 6) 跨资产宏观护栏调节
+        if (marketRegime.blockNewCryptoLp && isVolatileCryptoPool) {
+          score -= 24;
+        } else if (
+          marketRegime.regime === "CRYPTO_ISOLATED_CRASH" &&
+          marketRegime.rwaDecoupledSafe &&
+          steadiness.tier === "ROCK_SOLID"
+        ) {
+          score += 5;
+        } else if (marketRegime.regime === "MACRO_HIGH_RISK" && steadiness.tier === "HIGH_VOL") {
+          score -= 8;
+        }
+
+        // 7) 本金自我稀释惩罚 & 硬扣分项
+        if (dynamicCapitalApr.capacityStatus === "OVERSIZED") score -= 14;
+        else if (dynamicCapitalApr.capacityStatus === "TIGHT") score -= 5;
+        if (refDepthUsd < 2000) score -= 22;
+        else if (refDepthUsd < 6000) score -= 10;
+        if (isVolumeInflated7d) score -= 22;
+        if (vol24hUsd !== null && vol24hUsd === 0) score -= 22;
+        if (absSpread >= 2.0) score -= 18;
+        if (futuresGapDanger) score -= 20;
+        if (!m.isStablePair && effConc > 100) score -= 35;
+
+        liveScore = Math.max(0, Math.min(100, Math.round(score)));
+      }
+
       const liveVerdict: PoolVerdict =
         liveScore >= 72
           ? "强烈推荐"
@@ -2205,6 +2406,16 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
         pair24hAmpPct,
         pairAdrPct,
         underlyingMaxAmp5dPct,
+        annVol30dPct,
+        adr30dPct,
+        span30dPct,
+        maxDayRet30dPct,
+        ret5dPct,
+        ret30dPct,
+        steadiness,
+        calendar,
+        dynamicCapitalApr,
+        stableV4Audit,
         rangeSafetyRatio,
         estLvrDragAprPct,
         marketSessionState: sessionInfo.state,
@@ -2222,6 +2433,7 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       updatedAt,
       phase6EndMs: OKX_PHASE6_END_MS,
       totalPools: pools.length,
+      capitalUsd,
       okxSynced: okxRemote.ok,
       geckoSynced: Object.keys(geckoMap).length > 0,
       realQuotesCount,
@@ -2229,6 +2441,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       tokenPricesUsd,
       macroPulse,
       marketSessions,
+      marketRegime,
+      upcomingMacroEvents,
       pools,
     };
     cache.snapshot = snapshot;
@@ -2242,6 +2456,94 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
   } finally {
     if (cache.inflight === run) cache.inflight = null;
   }
+}
+
+/** 缓存命中但用户修改了投入本金时，毫秒级重算每个池子的动态稀释 APR 与 V4 稳定币 1/5/10-Tick 收益。 */
+async function repriceSnapshotForCapital(
+  base: OkxPoolsSnapshotResponse,
+  capitalUsd: number
+): Promise<OkxPoolsSnapshotResponse> {
+  const pools = await Promise.all(
+    base.pools.map(async (p) => {
+      let stableV4Audit = p.stableV4Audit;
+      if (p.protocolName === "Uniswap V4" && p.isStablePair && p.poolAddress.length === 66) {
+        stableV4Audit = await fetchV4StablePoolAudit({
+          poolId: p.poolAddress as `0x${string}`,
+          okxDailyUsd: p.okxDailyUsd,
+          capitalUsd,
+          token0Symbol: p.token0Symbol,
+          token1Symbol: p.token1Symbol,
+        }).catch(() => p.stableV4Audit);
+      }
+      const refDepthUsd = p.isStablePair
+        ? stableV4Audit
+          ? stableV4Audit.depth1bpUsd * 10
+          : p.depth8pctUsd * (CONC_8PCT / 40002.5)
+        : p.depth8pctUsd;
+      const effDailyLp = p.realDailyLpFeeUsd !== null ? p.realDailyLpFeeUsd : p.poolDailyLpFeeUsd;
+      const biasIlFactor = p.majorSide !== "none" && p.recommendedBiasPct >= 88 ? 0.5 : 1.0;
+      const dynamicCapitalApr = computeDynamicCapitalApr({
+        capitalUsd,
+        refDepthUsd,
+        dailyLpFeeUsd: effDailyLp,
+        dailyOkxUsd: p.okxDailyUsd,
+        estLvrDragAprPct: p.estLvrDragAprPct ?? 50,
+        biasIlFactor,
+        isStablePair: p.isStablePair,
+      });
+
+      const oldCapPen =
+        p.dynamicCapitalApr.capacityStatus === "OVERSIZED"
+          ? 14
+          : p.dynamicCapitalApr.capacityStatus === "TIGHT"
+            ? 5
+            : 0;
+      const newCapPen =
+        dynamicCapitalApr.capacityStatus === "OVERSIZED"
+          ? 14
+          : dynamicCapitalApr.capacityStatus === "TIGHT"
+            ? 5
+            : 0;
+      const aprDelta =
+        Math.max(0, Math.min(40, (dynamicCapitalApr.netAprPct + 25) * 0.26)) -
+        Math.max(0, Math.min(40, (p.dynamicCapitalApr.netAprPct + 25) * 0.26));
+      const liveScore =
+        p.isStablePair && stableV4Audit
+          ? stableV4Audit.realisticScore
+          : Math.max(0, Math.min(100, Math.round(p.liveScore + aprDelta - (newCapPen - oldCapPen))));
+      const liveVerdict: PoolVerdict =
+        liveScore >= 72
+          ? "强烈推荐"
+          : liveScore >= 56
+            ? "适合参与"
+            : liveScore >= 40
+              ? "观望择机"
+              : "建议避开";
+
+      const riskFlags = p.riskFlags.filter((f) => !f.text.startsWith("本金稀释过重"));
+      if (!p.isStablePair && dynamicCapitalApr.capacityStatus === "OVERSIZED") {
+        riskFlags.push({
+          level: "warn",
+          text: `本金稀释过重 (${dynamicCapitalApr.dilutionPct.toFixed(0)}%)`,
+        });
+      }
+
+      return {
+        ...p,
+        dynamicCapitalApr,
+        stableV4Audit,
+        riskFlags,
+        liveScore,
+        liveVerdict,
+      };
+    })
+  );
+
+  return {
+    ...base,
+    capitalUsd,
+    pools,
+  };
 }
 
 // ==================== 多仓真实总收益台账引擎 ====================

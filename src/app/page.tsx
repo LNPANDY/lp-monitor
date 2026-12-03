@@ -1,5 +1,6 @@
 "use client";
 import { useState, useEffect, useRef, useMemo } from "react";
+import Link from "next/link";
 import useSWR, { mutate } from "swr";
 import { fetcher, authHeaders, short, timeAgo, fmtFull, fmtTokenAmount } from "@/components/util";
 import { SwapQuoteSection } from "@/components/swap-quote-section";
@@ -25,6 +26,68 @@ import {
   type OkxRewardHistoryTarget,
 } from "@/components/okx-reward-history-modal";
 import { OKX_XLAYER_POOLS, OKX_PRODUCT_URL_BASE } from "@/lib/okx/xlayer-catalog";
+
+interface RiskUpcomingMacroEvent {
+  id: string;
+  title: string;
+  dateIso: string;
+  category: "FOMC" | "CPI" | "NFP" | "TECH" | "CRYPTO" | "OTHER";
+  severity: "high" | "medium";
+  note?: string;
+  hoursUntil: number;
+}
+
+interface RiskMarketRegimeSummary {
+  regime: "NORMAL" | "CRYPTO_ISOLATED_CRASH" | "MACRO_HIGH_RISK" | "BROAD_RISK_OFF";
+  severity: "ok" | "warn" | "danger";
+  title: string;
+  summary: string;
+  cryptoAvgChgPct: number | null;
+  equityFuturesAvgChgPct: number | null;
+  goldChgPct: number | null;
+  blockNewCryptoLp: boolean;
+  rwaDecoupledSafe: boolean;
+  upcomingHighEvents: RiskUpcomingMacroEvent[];
+  guidanceBullets: string[];
+}
+
+interface RiskPositionTriageOption {
+  label: string;
+  action: string;
+}
+
+interface RiskPositionTriageAdvice {
+  level: "ok" | "warn" | "danger";
+  direction: "below" | "above";
+  headline: string;
+  reason: string;
+  options: RiskPositionTriageOption[];
+}
+
+interface RiskRegimePayload {
+  updatedAt: string;
+  marketRegime: RiskMarketRegimeSummary;
+  upcomingMacroEvents: RiskUpcomingMacroEvent[];
+  macroPulse?: Array<{ symbol: string; category: string; chgPct: number | null }>;
+  triageByPositionId: Record<number, RiskPositionTriageAdvice>;
+}
+
+function fmtRiskSignedPct(v: number | null | undefined): string {
+  if (typeof v !== "number" || !Number.isFinite(v)) return "N/A";
+  return `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`;
+}
+
+function fmtMacroCountdown(hoursUntil: number): string {
+  if (!Number.isFinite(hoursUntil)) return "";
+  if (hoursUntil <= 0) {
+    const ago = Math.abs(hoursUntil);
+    return ago < 1 ? "刚刚" : `已过${Math.round(ago)}h`;
+  }
+  if (hoursUntil < 48) {
+    return `${Math.max(1, Math.round(hoursUntil))}h`;
+  }
+  return `${Math.round(hoursUntil / 24)}d`;
+}
 
 /** 推送冷却可选值（分钟） */
 const COOLDOWN_OPTIONS = [0, 2, 5, 10, 20, 30, 60];
@@ -393,10 +456,18 @@ export default function DashboardPage() {
     fetcher,
     { refreshInterval: 120_000, revalidateOnFocus: false }
   );
+  const { data: riskRegimeData, mutate: reloadRiskRegime } =
+    useSWR<RiskRegimePayload>("/api/risk/regime", fetcher, {
+      refreshInterval: 60_000,
+    });
   function reloadPos() {
     reloadActivePos();
     reloadClosedPos();
+    reloadRiskRegime();
   }
+  const marketRegime = riskRegimeData?.marketRegime ?? null;
+  const upcomingMacroEvents = riskRegimeData?.upcomingMacroEvents ?? [];
+  const triageByPositionId = riskRegimeData?.triageByPositionId ?? {};
   const { data: mon, mutate: reloadMon } = useSWR<MonitorState>(
     "/api/monitor",
     fetcher,
@@ -727,6 +798,15 @@ export default function DashboardPage() {
           </button>
         </div>
       </div>
+
+      {/* 顶部跨资产市场状态 & 宏观高危护栏横幅 */}
+      {marketRegime && (
+        <MarketRegimeBanner
+          marketRegime={marketRegime}
+          upcomingMacroEvents={upcomingMacroEvents}
+          updatedAt={riskRegimeData?.updatedAt}
+        />
+      )}
 
       {/* 当发现质押异动时自动强制展开红色异动告警面板；平时点击顶部绿色小圆点可按需展开详情 */}
       {ZIA_FEATURES_ENABLED && (hasSecAnomaly || showSecurityDrawer) && (
@@ -1245,6 +1325,7 @@ export default function DashboardPage() {
                     onSaveCostBasis={savePositionCostBasis}
                     onOpenOkxHistory={setOkxHistoryTarget}
                     binanceRt={binanceRt}
+                    triageAdvice={triageByPositionId?.[p.id] ?? null}
                     highlight
                     onFlipped={reloadPos}
                     onReopenPool={handleReopenPool}
@@ -1279,6 +1360,7 @@ export default function DashboardPage() {
                     onSaveCostBasis={savePositionCostBasis}
                     onOpenOkxHistory={setOkxHistoryTarget}
                     binanceRt={binanceRt}
+                    triageAdvice={triageByPositionId?.[p.id] ?? null}
                     onFlipped={reloadPos}
                     onReopenPool={handleReopenPool}
                   />
@@ -1332,6 +1414,226 @@ export default function DashboardPage() {
         onClose={() => setOkxHistoryTarget(null)}
         onProbed={() => reloadPositionFees()}
       />
+    </div>
+  );
+}
+
+function MarketRegimeBanner({
+  marketRegime,
+  upcomingMacroEvents,
+  updatedAt,
+}: {
+  marketRegime: RiskMarketRegimeSummary;
+  upcomingMacroEvents: RiskUpcomingMacroEvent[];
+  updatedAt?: string;
+}) {
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (marketRegime.severity === "danger") {
+      setUserExpanded(null);
+    }
+  }, [marketRegime.severity]);
+
+  const isExpanded =
+    userExpanded !== null ? userExpanded : marketRegime.severity !== "ok";
+
+  const highEvents = (
+    upcomingMacroEvents.length > 0
+      ? upcomingMacroEvents
+      : marketRegime.upcomingHighEvents || []
+  ).filter((ev) => ev.severity === "high");
+
+  const containerCls =
+    marketRegime.severity === "danger"
+      ? "border-rose-500/40 bg-rose-500/[0.08] bg-gradient-to-r from-rose-500/[0.12] via-rose-500/[0.06] to-transparent"
+      : marketRegime.severity === "warn"
+        ? "border-amber-500/40 bg-amber-500/[0.08] bg-gradient-to-r from-amber-500/[0.10] via-amber-500/[0.05] to-transparent"
+        : "border-emerald-500/25 bg-emerald-500/[0.05]";
+
+  const titleCls =
+    marketRegime.severity === "danger"
+      ? "text-rose-200"
+      : marketRegime.severity === "warn"
+        ? "text-amber-200"
+        : "text-emerald-200";
+
+  const dotCls =
+    marketRegime.severity === "danger"
+      ? "bg-rose-400 shadow-[0_0_8px_#fb7185] animate-pulse"
+      : marketRegime.severity === "warn"
+        ? "bg-amber-400 shadow-[0_0_8px_#fbbf24]"
+        : "bg-emerald-400 shadow-[0_0_6px_#34d399]";
+
+  const cryptoPct = marketRegime.cryptoAvgChgPct;
+  const equityPct = marketRegime.equityFuturesAvgChgPct;
+  const goldPct = marketRegime.goldChgPct;
+
+  const snapshotPills = (
+    <>
+      {cryptoPct !== null && (
+        <span
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+            cryptoPct <= -3.5
+              ? "border-rose-400/40 bg-rose-500/15 text-rose-200 font-semibold"
+              : cryptoPct < 0
+                ? "border-amber-400/30 bg-amber-500/10 text-amber-200"
+                : "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+          }`}
+        >
+          <span>{cryptoPct < 0 ? "BTC/ETH 均跌" : "BTC/ETH"}</span>
+          <span>{fmtRiskSignedPct(cryptoPct)}</span>
+        </span>
+      )}
+      {equityPct !== null && (
+        <span
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+            equityPct <= -1.8
+              ? "border-rose-400/40 bg-rose-500/15 text-rose-200 font-semibold"
+              : equityPct < 0
+                ? "border-white/15 bg-white/[0.05] text-ink-soft"
+                : "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+          }`}
+        >
+          <span>美股期货</span>
+          <span>{fmtRiskSignedPct(equityPct)}</span>
+        </span>
+      )}
+      {goldPct !== null && (
+        <span
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+            goldPct >= 0
+              ? "border-amber-300/30 bg-amber-400/10 text-amber-200"
+              : "border-white/15 bg-white/[0.05] text-ink-soft"
+          }`}
+        >
+          <span>黄金</span>
+          <span>{fmtRiskSignedPct(goldPct)}</span>
+        </span>
+      )}
+    </>
+  );
+
+  const macroPills = highEvents.slice(0, 4).map((ev) => {
+    const urgent = ev.hoursUntil <= 24 && ev.hoursUntil >= -2;
+    const near = ev.hoursUntil <= 72 && ev.hoursUntil >= -2;
+    return (
+      <span
+        key={ev.id}
+        title={`${ev.title}${ev.note ? ` · ${ev.note}` : ""} (${new Date(ev.dateIso).toLocaleString()})`}
+        className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] ${
+          urgent
+            ? "border-rose-400/45 bg-rose-500/20 text-rose-100 font-semibold"
+            : near
+              ? "border-amber-400/40 bg-amber-500/15 text-amber-200"
+              : "border-white/15 bg-surface-0/60 text-ink-soft"
+        }`}
+      >
+        📅 {ev.category} {fmtMacroCountdown(ev.hoursUntil)}
+      </span>
+    );
+  });
+
+  const statusBadges = (
+    <>
+      {marketRegime.blockNewCryptoLp && (
+        <span className="inline-flex items-center rounded-full border border-rose-400/45 bg-rose-500/20 px-2 py-0.5 text-[11px] font-semibold text-rose-100">
+          🚫 暂缓拿U开加密LP
+        </span>
+      )}
+      {marketRegime.rwaDecoupledSafe ? (
+        <span className="inline-flex items-center rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
+          🛡️ 防御RWA解耦正常
+        </span>
+      ) : (
+        <span className="inline-flex items-center rounded-full border border-rose-400/35 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-200">
+          ⚠️ 跨市场共振避险
+        </span>
+      )}
+    </>
+  );
+
+  const linkBtn = (
+    <Link
+      href="/okx-xlayer"
+      className="inline-flex items-center gap-1 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 hover:text-white shrink-0"
+    >
+      查看防御池排行 →
+    </Link>
+  );
+
+  if (!isExpanded) {
+    return (
+      <div
+        className={`rounded-xl border px-3.5 py-2 transition ${containerCls}`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className={`inline-block h-2 w-2 rounded-full shrink-0 ${dotCls}`} />
+            <span
+              className={`text-xs font-semibold ${titleCls}`}
+              title={marketRegime.summary}
+            >
+              {marketRegime.title}
+            </span>
+            {snapshotPills}
+            {statusBadges}
+            {macroPills}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {linkBtn}
+            <button
+              type="button"
+              onClick={() => setUserExpanded(true)}
+              className="rounded px-1.5 py-0.5 text-[11px] text-ink-soft hover:bg-white/[0.06] hover:text-ink transition"
+            >
+              详情 ▼
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`rounded-xl border px-4 py-3 space-y-2 transition ${containerCls}`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className={`inline-block h-2.5 w-2.5 rounded-full shrink-0 ${dotCls}`} />
+          <span className={`text-sm font-semibold ${titleCls}`}>
+            {marketRegime.title}
+          </span>
+          {statusBadges}
+          {updatedAt && (
+            <span className="text-[11px] text-ink-muted">
+              · {timeAgo(updatedAt)}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          {linkBtn}
+          <button
+            type="button"
+            onClick={() => setUserExpanded(false)}
+            className="rounded px-1.5 py-0.5 text-[11px] text-ink-soft hover:bg-white/[0.06] hover:text-ink transition"
+          >
+            收起 ▲
+          </button>
+        </div>
+      </div>
+
+      <p className="text-xs leading-relaxed text-ink/90">
+        {marketRegime.summary}
+      </p>
+
+      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+        {snapshotPills}
+        {macroPills.length > 0 && (
+          <span className="mx-0.5 text-[11px] text-ink-muted">|</span>
+        )}
+        {macroPills}
+      </div>
     </div>
   );
 }
@@ -2385,6 +2687,7 @@ function PositionCard({
   onSaveCostBasis,
   onOpenOkxHistory,
   binanceRt,
+  triageAdvice,
   highlight,
   closed,
   onFlipped,
@@ -2410,6 +2713,7 @@ function PositionCard({
   }) => Promise<void> | void;
   onOpenOkxHistory?: (target: OkxRewardHistoryTarget) => void;
   binanceRt?: UseBinanceRealtimeReturn;
+  triageAdvice?: RiskPositionTriageAdvice | null;
   highlight?: boolean;
   closed?: boolean;
   onFlipped?: () => void;
@@ -2886,6 +3190,68 @@ function PositionCard({
             </div>
           )}
         </div>
+
+        {/* ==================== 破位处置护栏（越界仓位结构化分诊建议） ==================== */}
+        {!closed && !inRange && triageAdvice && (() => {
+          const panelCls =
+            triageAdvice.level === "danger"
+              ? "border-rose-500/45 bg-rose-500/[0.09]"
+              : triageAdvice.level === "ok"
+                ? "border-emerald-500/40 bg-emerald-500/[0.09]"
+                : "border-amber-500/45 bg-amber-500/[0.09]";
+          const headlineCls =
+            triageAdvice.level === "danger"
+              ? "text-rose-200"
+              : triageAdvice.level === "ok"
+                ? "text-emerald-200"
+                : "text-amber-200";
+          const tagCls =
+            triageAdvice.level === "danger"
+              ? "border-rose-400/40 bg-rose-500/20 text-rose-200"
+              : triageAdvice.level === "ok"
+                ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-200"
+                : "border-amber-400/40 bg-amber-500/20 text-amber-200";
+          const optionBoxCls =
+            triageAdvice.level === "danger"
+              ? "border-rose-400/25 bg-surface-0/70"
+              : triageAdvice.level === "ok"
+                ? "border-emerald-400/25 bg-surface-0/70"
+                : "border-amber-400/25 bg-surface-0/70";
+          return (
+            <div className={`my-1.5 rounded-lg border p-2.5 text-xs space-y-2 ${panelCls}`}>
+              <div className="flex flex-wrap items-start justify-between gap-1.5">
+                <div className={`font-semibold leading-snug ${headlineCls}`}>
+                  🛡️ {triageAdvice.headline}
+                </div>
+                <span
+                  className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${tagCls}`}
+                >
+                  破位处置护栏
+                </span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-ink/90">
+                {triageAdvice.reason}
+              </p>
+              {triageAdvice.options.length > 0 && (
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                  {triageAdvice.options.map((opt, idx) => (
+                    <div
+                      key={`${opt.label}-${idx}`}
+                      className={`rounded-md border px-2 py-1.5 space-y-0.5 ${optionBoxCls}`}
+                    >
+                      <div className={`text-[11px] font-semibold ${headlineCls}`}>
+                        {opt.label}
+                      </div>
+                      <div className="text-[11px] leading-snug text-ink-soft">
+                        {opt.action}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* ==================== Module ③：实时双币持仓拆解（左主币 / 右计价币，对齐展示顺序） ==================== */}
         {!closed && holdings && primaryHoldings && secondaryHoldings && (

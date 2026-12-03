@@ -32,6 +32,14 @@ import {
 import { ownerOf } from "../adapters/v3-fork";
 import { notifyAll } from "../notify";
 import { shouldPush, recordPush } from "../notify/dedup";
+import { RWA_YAHOO_TICKERS } from "../okx/xlayer-catalog";
+import { cleanRwaBaseKey, fetchOkxXLayerPoolsSnapshot } from "../okx/xlayer-service";
+import {
+  buildPositionTriageAdvice,
+  evaluateMarketRegime,
+  getUpcomingMacroEvents,
+  type MarketRegimeSummary,
+} from "../risk/market-regime";
 import {
   loadAllMappings,
   buildQuotesByAddr,
@@ -333,7 +341,34 @@ async function processPosition(ctx: ScanCtx, dp: DiscoveredPosition): Promise<Sc
     if (rangeTrigger) {
       const alertType = !inRange ? "out_of_range" : "re_in_range";
       if (shouldPush(positionRow.id, alertType, alertType)) {
-        const n = buildNotification(w, chain.name, dex.name, dp, r, sym0, sym1, positionRow.pair_flip, price0Human, alertType, dec0, dec1);
+        let marketRegime: MarketRegimeSummary | null = null;
+        if (alertType === "out_of_range") {
+          try {
+            const snap = await Promise.race([
+              fetchOkxXLayerPoolsSnapshot(),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+            ]);
+            marketRegime =
+              snap?.marketRegime ?? evaluateMarketRegime([], getUpcomingMacroEvents(168));
+          } catch {
+            marketRegime = evaluateMarketRegime([], getUpcomingMacroEvents(168));
+          }
+        }
+        const n = buildNotification(
+          w,
+          chain.name,
+          dex.name,
+          dp,
+          r,
+          sym0,
+          sym1,
+          positionRow.pair_flip,
+          price0Human,
+          alertType,
+          dec0,
+          dec1,
+          marketRegime
+        );
         const sendRes = await notifyAll(n);
         alertsSent++;
 
@@ -512,7 +547,8 @@ export function buildNotification(
   price0Human: string = "",
   alertType: "out_of_range" | "re_in_range" = "out_of_range",
   dec0?: number,
-  dec1?: number
+  dec1?: number,
+  marketRegime?: MarketRegimeSummary | null
 ) {
   const tag = w.label ? `[${w.label}]` : "";
   const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
@@ -553,12 +589,48 @@ export function buildNotification(
   );
   const dirIcon = outDir.isAboveUpper ? "📈" : "📉";
   const title = `⚠️ LP 越界 (${outDir.actionLabel}) ${tag} ${displayPair} · ${chainName}/${dexName}`;
+
+  let triageBlock = "";
+  if (marketRegime) {
+    const stableSet = new Set(["USDG", "USDC", "USDT", "USDT0", "DAI", "USDE", "FDUSD"]);
+    const s0 = String(sym0 || "").toUpperCase();
+    const s1 = String(sym1 || "").toUpperCase();
+    const isStable = stableSet.has(s0) && stableSet.has(s1);
+    const c0 = cleanRwaBaseKey(sym0 || "");
+    const c1 = cleanRwaBaseKey(sym1 || "");
+    const isRwa =
+      !isStable &&
+      (c0 === "PAXG" || c1 === "PAXG" || Boolean(RWA_YAHOO_TICKERS[c0]) || Boolean(RWA_YAHOO_TICKERS[c1]));
+    const boundTick = r.status.currentTick < r.tickLower ? r.tickLower : r.tickUpper;
+    const deviationPct = Number(
+      ((Math.pow(1.0001, Math.abs(r.status.currentTick - boundTick)) - 1) * 100).toFixed(2)
+    );
+    const advice = buildPositionTriageAdvice({
+      status: "out-of-range",
+      direction: outDir.isAboveUpper ? "above" : "below",
+      deviationPct,
+      pairLabel: displayPair,
+      isRwa,
+      isStable,
+      regime: marketRegime,
+      poolBonusAprPct: null,
+    });
+    if (advice) {
+      triageBlock =
+        `\n🛡️ 处置护栏: ${advice.headline}\n` +
+        `状态: ${marketRegime.title}\n` +
+        advice.options.map((o, idx) => `${idx + 1}) ${o.label}: ${o.action}`).join("\n") +
+        `\n`;
+    }
+  }
+
   const body =
     `${dirIcon} 仓位 #${dp.tokenId}（${displayPair}）已${outDir.actionLabel}（${outDir.boundLabel}）！\n` +
     `当前价格: 1 ${displayLabel0} ≈ ${displayPrice} ${displayLabel1}\n` +
     `价格区间: ${range.priceLow} ~ ${range.priceHigh} ${displayLabel1}\n` +
     (dp.source === "staking" ? `来源: 质押 @ ${short(dp.stakerContract ?? "")}\n` : `来源: 直接持有\n`) +
-    `钱包: ${w.address}`;
+    `钱包: ${w.address}` +
+    triageBlock;
   return { title, body };
 }
 

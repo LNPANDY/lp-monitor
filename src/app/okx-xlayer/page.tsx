@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import useSWR from "swr";
 import { encodeFunctionData, parseAbi, type Address } from "viem";
 import { fetcher, authHeaders, short } from "@/components/util";
@@ -30,8 +30,93 @@ const NPM_REMOVE_ABI = parseAbi([
   "function multicall(bytes[] data) payable returns (bytes[] results)",
 ]);
 
-type GroupFilter = "live_top" | "recommended" | "bias95" | "crypto247" | "corr_rwa" | "all";
+type GroupFilter =
+  | "live_top"
+  | "rock_solid"
+  | "recommended"
+  | "bias95"
+  | "crypto247"
+  | "corr_rwa"
+  | "all";
 type PresetMode = "bias95" | "bias88" | "sym50" | "custom";
+
+type ClientMacroEventCategory = "FOMC" | "CPI" | "NFP" | "TECH" | "CRYPTO" | "OTHER";
+type ClientMacroEventSeverity = "high" | "medium";
+
+interface ClientMacroEventItem {
+  id: string;
+  title: string;
+  dateIso: string;
+  category: ClientMacroEventCategory;
+  severity: ClientMacroEventSeverity;
+  note?: string;
+}
+
+interface ClientUpcomingMacroEvent extends ClientMacroEventItem {
+  hoursUntil: number;
+}
+
+const MACRO_EVENT_CATEGORIES: readonly ClientMacroEventCategory[] = [
+  "FOMC",
+  "CPI",
+  "NFP",
+  "TECH",
+  "CRYPTO",
+  "OTHER",
+];
+
+const STEADINESS_TIER_ORDER: Record<string, number> = {
+  ROCK_SOLID: 0,
+  STEADY: 1,
+  STABLE: 2,
+  PSEUDO_STEADY: 3,
+  HIGH_VOL: 4,
+};
+
+const STEADINESS_BADGE: Record<string, { label: string; cls: string }> = {
+  ROCK_SOLID: {
+    label: "真稳健",
+    cls: "border-emerald-400/50 bg-emerald-500/15 text-emerald-200",
+  },
+  STEADY: {
+    label: "稳健",
+    cls: "border-teal-400/40 bg-teal-500/15 text-teal-200",
+  },
+  STABLE: {
+    label: "稳定币",
+    cls: "border-cyan-400/40 bg-cyan-500/15 text-cyan-200",
+  },
+  PSEUDO_STEADY: {
+    label: "伪稳健",
+    cls: "border-amber-400/50 bg-amber-500/15 text-amber-200",
+  },
+  HIGH_VOL: {
+    label: "高波动",
+    cls: "border-rose-400/50 bg-rose-500/15 text-rose-200",
+  },
+};
+
+function formatMacroCountdownPill(ev: ClientUpcomingMacroEvent): string {
+  const shortName =
+    ev.category === "NFP"
+      ? "非农"
+      : ev.category === "FOMC"
+        ? "FOMC"
+        : ev.category === "CPI"
+          ? "CPI"
+          : ev.title.length > 8
+            ? `${ev.title.slice(0, 8)}…`
+            : ev.title;
+  if (ev.hoursUntil <= 0) return `📅 ${shortName} 已公布`;
+  if (ev.hoursUntil < 18) return `📅 ${shortName} ${Math.max(1, Math.round(ev.hoursUntil))}h`;
+  return `📅 ${shortName} D-${Math.max(1, Math.round(ev.hoursUntil / 24))}`;
+}
+
+function defaultMacroDatetimeLocal(): string {
+  const d = new Date(Date.now() + 24 * 3_600_000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:30`;
+}
 
 const GROUP_BADGE: Record<StrategyGroup, { label: string; cls: string }> = {
   bias95: { label: "95/5 躺吃", cls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300" },
@@ -311,10 +396,23 @@ export default function OkxXLayerPage() {
 
   // 全局模拟参数
   const [capitalUsd, setCapitalUsd] = useState<number>(2000);
+  const [debouncedCapitalUsd, setDebouncedCapitalUsd] = useState<number>(2000);
   const [presetMode, setPresetMode] = useState<PresetMode>("bias95");
   const [customWidthTicks, setCustomWidthTicks] = useState<number>(800); // 800 ticks ≈ 8.33% (>750 ticks红线)
   const [customBiasPct, setCustomBiasPct] = useState<number>(95);
   const [refreshingPools, setRefreshingPools] = useState(false);
+
+  // 宏观日历管理抽屉状态
+  const [showMacroDrawer, setShowMacroDrawer] = useState(false);
+  const [macroEventsList, setMacroEventsList] = useState<ClientMacroEventItem[]>([]);
+  const [loadingMacroEvents, setLoadingMacroEvents] = useState(false);
+  const [macroTitle, setMacroTitle] = useState("");
+  const [macroDateLocal, setMacroDateLocal] = useState(() => defaultMacroDatetimeLocal());
+  const [macroCategory, setMacroCategory] = useState<ClientMacroEventCategory>("FOMC");
+  const [macroSeverity, setMacroSeverity] = useState<ClientMacroEventSeverity>("high");
+  const [macroNote, setMacroNote] = useState("");
+  const [savingMacro, setSavingMacro] = useState(false);
+  const [deletingMacroId, setDeletingMacroId] = useState<string | null>(null);
 
   // 台账与平仓状态
   const [walletOverride, setWalletOverride] = useState<string>("");
@@ -325,13 +423,24 @@ export default function OkxXLayerPage() {
   const [submittingLedger, setSubmittingLedger] = useState(false);
   const [removingTokenId, setRemovingTokenId] = useState<string | null>(null);
 
+  // 本金变更防抖 250ms 同步后端（触发 2ms 重算 liveScore / dynamicCapitalApr / V4 稳定币 APR）
+  const normalizedCapitalUsd = Math.max(100, Math.round(capitalUsd || 2000));
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedCapitalUsd(normalizedCapitalUsd);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [normalizedCapitalUsd]);
+
+  const poolsUrl = `/api/okx-xlayer/pools?capital=${debouncedCapitalUsd}`;
   const {
     data: poolsResp,
     isLoading: poolsLoading,
     mutate: mutatePools,
-  } = useSWR<OkxPoolsSnapshotResponse>("/api/okx-xlayer/pools", fetcher, {
+  } = useSWR<OkxPoolsSnapshotResponse>(poolsUrl, fetcher, {
     refreshInterval: 90_000,
     revalidateOnFocus: false,
+    keepPreviousData: true,
   });
 
   const targetWallet = walletOverride.trim() || connectedWallet || "";
@@ -351,7 +460,7 @@ export default function OkxXLayerPage() {
   const handleForceRefreshPools = useCallback(async () => {
     setRefreshingPools(true);
     try {
-      const fresh = await fetcher("/api/okx-xlayer/pools?force=1");
+      const fresh = await fetcher(`/api/okx-xlayer/pools?force=1&capital=${debouncedCapitalUsd}`);
       await mutatePools(fresh, false);
       toast.success(`已刷新 X Layer ${fresh?.totalPools ?? 52} 池链上深度、24h 真实成交量与跨市场行情`);
     } catch (e: any) {
@@ -359,7 +468,87 @@ export default function OkxXLayerPage() {
     } finally {
       setRefreshingPools(false);
     }
-  }, [mutatePools]);
+  }, [debouncedCapitalUsd, mutatePools]);
+
+  const loadMacroEventsList = useCallback(async () => {
+    setLoadingMacroEvents(true);
+    try {
+      const res = await fetch("/api/macro-events", { headers: authHeaders() });
+      const j = await res.json();
+      if (!res.ok || !j.ok) throw new Error(j.error || "读取宏观日历失败");
+      setMacroEventsList(Array.isArray(j.events) ? j.events : []);
+    } catch (e: any) {
+      toast.error(e?.message || "读取宏观日历失败");
+    } finally {
+      setLoadingMacroEvents(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (showMacroDrawer) {
+      void loadMacroEventsList();
+    }
+  }, [showMacroDrawer, loadMacroEventsList]);
+
+  const handleAddMacroEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = macroTitle.trim();
+    if (!title) {
+      toast.error("请填写宏观风险事件标题");
+      return;
+    }
+    const ts = Date.parse(macroDateLocal);
+    if (!Number.isFinite(ts)) {
+      toast.error("请选择合法的事件日期与时间");
+      return;
+    }
+    setSavingMacro(true);
+    try {
+      const res = await fetch("/api/macro-events", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders() },
+        body: JSON.stringify({
+          title,
+          dateIso: new Date(ts).toISOString(),
+          category: macroCategory,
+          severity: macroSeverity,
+          note: macroNote.trim() || undefined,
+        }),
+      });
+      const j = await res.json();
+      if (!res.ok || !j.ok) throw new Error(j.error || "保存宏观事件失败");
+      setMacroEventsList(Array.isArray(j.events) ? j.events : []);
+      setMacroTitle("");
+      setMacroNote("");
+      toast.success("已添加宏观风险日，正在刷新市场状态...");
+      const fresh = await fetcher(`/api/okx-xlayer/pools?force=1&capital=${debouncedCapitalUsd}`);
+      await mutatePools(fresh, false);
+    } catch (err: any) {
+      toast.error(err?.message || "保存宏观事件失败");
+    } finally {
+      setSavingMacro(false);
+    }
+  };
+
+  const handleDeleteMacroEvent = async (id: string) => {
+    setDeletingMacroId(id);
+    try {
+      const res = await fetch(`/api/macro-events?id=${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: authHeaders(),
+      });
+      const j = await res.json();
+      if (!res.ok || !j.ok) throw new Error(j.error || "删除宏观事件失败");
+      setMacroEventsList(Array.isArray(j.events) ? j.events : []);
+      toast.success("已删除宏观风险日，正在刷新快照...");
+      const fresh = await fetcher(`/api/okx-xlayer/pools?force=1&capital=${debouncedCapitalUsd}`);
+      await mutatePools(fresh, false);
+    } catch (err: any) {
+      toast.error(err?.message || "删除宏观事件失败");
+    } finally {
+      setDeletingMacroId(null);
+    }
+  };
 
   const effectiveWidthTicks = useMemo(() => {
     if (presetMode === "custom") return customWidthTicks;
@@ -409,7 +598,10 @@ export default function OkxXLayerPage() {
         if (groupFilter === "live_top" && (pool.liveScore ?? 0) < 45) return false;
         if (groupFilter !== "live_top" && pool.strategyGroup === "avoid") return false;
       }
-      if (groupFilter === "recommended") {
+      if (groupFilter === "rock_solid") {
+        const tier = pool.steadiness?.tier;
+        if (tier !== "ROCK_SOLID" && tier !== "STEADY") return false;
+      } else if (groupFilter === "recommended") {
         if (!["bias95", "crypto247", "corr_rwa"].includes(pool.strategyGroup)) return false;
       } else if (groupFilter !== "all" && groupFilter !== "live_top") {
         if (pool.strategyGroup !== groupFilter) return false;
@@ -419,6 +611,15 @@ export default function OkxXLayerPage() {
       }
       return true;
     });
+    if (groupFilter === "rock_solid") {
+      return [...list].sort(
+        (a, b) =>
+          (STEADINESS_TIER_ORDER[a.pool.steadiness?.tier ?? "HIGH_VOL"] ?? 9) -
+            (STEADINESS_TIER_ORDER[b.pool.steadiness?.tier ?? "HIGH_VOL"] ?? 9) ||
+          (b.pool.liveScore ?? 0) - (a.pool.liveScore ?? 0) ||
+          b.plan.estNetAprCappedPct - a.plan.estNetAprCappedPct
+      );
+    }
     if (groupFilter === "live_top") {
       return [...list].sort(
         (a, b) =>
@@ -661,6 +862,256 @@ export default function OkxXLayerPage() {
           </div>
         </div>
 
+        {/* 跨资产市场状态护栏（Market Regime Banner）+ 宏观事件倒计时 & 管理抽屉 */}
+        {poolsResp?.marketRegime && (
+          <div
+            className={`mt-3 rounded-xl border p-3 space-y-2 ${
+              poolsResp.marketRegime.regime === "BROAD_RISK_OFF"
+                ? "border-red-500/50 bg-red-500/[0.14]"
+                : poolsResp.marketRegime.regime === "CRYPTO_ISOLATED_CRASH"
+                  ? "border-rose-500/45 bg-rose-500/[0.11]"
+                  : poolsResp.marketRegime.regime === "MACRO_HIGH_RISK"
+                    ? "border-amber-500/45 bg-amber-500/[0.10]"
+                    : "border-emerald-500/25 bg-emerald-500/[0.06]"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={`text-xs font-bold ${
+                    poolsResp.marketRegime.regime === "BROAD_RISK_OFF"
+                      ? "text-red-200"
+                      : poolsResp.marketRegime.regime === "CRYPTO_ISOLATED_CRASH"
+                        ? "text-rose-200"
+                        : poolsResp.marketRegime.regime === "MACRO_HIGH_RISK"
+                          ? "text-amber-200"
+                          : "text-emerald-200"
+                  }`}
+                >
+                  {poolsResp.marketRegime.regime === "BROAD_RISK_OFF"
+                    ? "🚨"
+                    : poolsResp.marketRegime.regime === "CRYPTO_ISOLATED_CRASH"
+                      ? "⚠️"
+                      : poolsResp.marketRegime.regime === "MACRO_HIGH_RISK"
+                        ? "⏳"
+                        : "✅"}{" "}
+                  {poolsResp.marketRegime.title}
+                </span>
+                {poolsResp.marketRegime.blockNewCryptoLp && (
+                  <span className="rounded-full border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10.5px] font-semibold text-rose-100">
+                    🚫 暂缓拿U开加密LP
+                  </span>
+                )}
+                {poolsResp.marketRegime.rwaDecoupledSafe && (
+                  <span className="rounded-full border border-emerald-400/50 bg-emerald-500/20 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-100">
+                    🛡️ 防御美股RWA解耦可用
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(poolsResp.upcomingMacroEvents || []).slice(0, 4).map((ev) => (
+                  <span
+                    key={ev.id}
+                    title={`${ev.title} (${ev.dateIso.replace("T", " ").slice(0, 16)} UTC)${ev.note ? ` · ${ev.note}` : ""}`}
+                    className={`rounded-full border px-2 py-0.5 font-mono text-[10.5px] font-medium ${
+                      ev.severity === "high"
+                        ? "border-amber-400/45 bg-amber-500/15 text-amber-200"
+                        : "border-slate-500/40 bg-slate-800/70 text-slate-300"
+                    }`}
+                  >
+                    {formatMacroCountdownPill(ev)}
+                  </span>
+                ))}
+                <button
+                  type="button"
+                  aria-expanded={showMacroDrawer}
+                  aria-controls="macro-calendar-drawer"
+                  onClick={() => setShowMacroDrawer((v) => !v)}
+                  className="rounded-lg border border-white/15 bg-slate-950/70 px-2 py-0.5 text-[10.5px] font-medium text-slate-200 transition hover:bg-white/10"
+                >
+                  ⚙️ 管理宏观日历
+                </button>
+              </div>
+            </div>
+
+            <p className="text-[11.5px] leading-relaxed text-slate-200/95">
+              {poolsResp.marketRegime.summary}
+            </p>
+
+            {poolsResp.marketRegime.guidanceBullets &&
+              poolsResp.marketRegime.guidanceBullets.length > 0 && (
+                <ul className="grid grid-cols-1 gap-1 text-[11px] text-slate-300/90 md:grid-cols-2">
+                  {poolsResp.marketRegime.guidanceBullets.map((b, i) => (
+                    <li key={i} className="flex items-start gap-1.5">
+                      <span className="mt-0.5 text-cyan-400">•</span>
+                      <span>{b}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+            {/* 内联宏观事件日历管理抽屉 */}
+            {showMacroDrawer && (
+              <div
+                id="macro-calendar-drawer"
+                className="mt-2 rounded-xl border border-white/10 bg-slate-950/85 p-3 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span id="macro-drawer-heading" className="text-xs font-semibold text-white">
+                    📅 宏观风险事件日历管理（FOMC / CPI / 非农 / 财报 / 自定义）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowMacroDrawer(false)}
+                    className="rounded px-2 py-0.5 text-[11px] text-slate-400 hover:bg-white/10 hover:text-white"
+                  >
+                    收起 ✕
+                  </button>
+                </div>
+
+                {/* 已有事件列表 */}
+                <div className="max-h-40 space-y-1 overflow-y-auto">
+                  {loadingMacroEvents ? (
+                    <div className="py-2 text-[11px] text-slate-400">正在加载宏观事件...</div>
+                  ) : macroEventsList.length === 0 ? (
+                    <div className="py-2 text-[11px] text-slate-500">
+                      当前无已保存的宏观事件，可在下方新增。
+                    </div>
+                  ) : (
+                    macroEventsList.map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-slate-900/70 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded border px-1.5 py-0 font-mono text-[10px] ${
+                              ev.severity === "high"
+                                ? "border-rose-500/40 bg-rose-500/15 text-rose-200"
+                                : "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                            }`}
+                          >
+                            {ev.category} · {ev.severity === "high" ? "高危" : "中危"}
+                          </span>
+                          <span className="font-semibold text-white">{ev.title}</span>
+                          <span className="font-mono text-[10px] text-cyan-300">
+                            {ev.dateIso.replace("T", " ").slice(0, 16)} UTC
+                          </span>
+                          {ev.note && <span className="text-slate-400">— {ev.note}</span>}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteMacroEvent(ev.id)}
+                          disabled={deletingMacroId === ev.id}
+                          className="rounded border border-rose-500/35 bg-rose-500/10 px-2 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+                        >
+                          {deletingMacroId === ev.id ? "删除中..." : "删除"}
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {/* 新增事件内联表单 */}
+                <form
+                  onSubmit={handleAddMacroEvent}
+                  aria-labelledby="macro-drawer-heading"
+                  className="grid grid-cols-1 gap-2 border-t border-white/10 pt-2.5 sm:grid-cols-12"
+                >
+                  <div className="sm:col-span-3">
+                    <label htmlFor="macro-title" className="block text-[10px] text-slate-400">
+                      事件标题 *
+                    </label>
+                    <input
+                      id="macro-title"
+                      name="title"
+                      type="text"
+                      required
+                      maxLength={120}
+                      placeholder="如 美联储 FOMC / NVDA 财报"
+                      value={macroTitle}
+                      onChange={(e) => setMacroTitle(e.target.value)}
+                      className="mt-0.5 w-full rounded-lg border border-white/15 bg-slate-900 px-2 py-1.5 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label htmlFor="macro-date" className="block text-[10px] text-slate-400">
+                      时间 (本地自动转 UTC) *
+                    </label>
+                    <input
+                      id="macro-date"
+                      name="dateIso"
+                      type="datetime-local"
+                      required
+                      value={macroDateLocal}
+                      onChange={(e) => setMacroDateLocal(e.target.value)}
+                      className="mt-0.5 w-full rounded-lg border border-white/15 bg-slate-900 px-2 py-1.5 font-mono text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label htmlFor="macro-category" className="block text-[10px] text-slate-400">
+                      分类
+                    </label>
+                    <select
+                      id="macro-category"
+                      name="category"
+                      value={macroCategory}
+                      onChange={(e) => setMacroCategory(e.target.value as ClientMacroEventCategory)}
+                      className="mt-0.5 w-full rounded-lg border border-white/15 bg-slate-900 px-2 py-1.5 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    >
+                      {MACRO_EVENT_CATEGORIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-1">
+                    <label htmlFor="macro-severity" className="block text-[10px] text-slate-400">
+                      级别
+                    </label>
+                    <select
+                      id="macro-severity"
+                      name="severity"
+                      value={macroSeverity}
+                      onChange={(e) => setMacroSeverity(e.target.value as ClientMacroEventSeverity)}
+                      className="mt-0.5 w-full rounded-lg border border-white/15 bg-slate-900 px-2 py-1.5 text-xs text-white focus:border-cyan-400 focus:outline-none"
+                    >
+                      <option value="high">高危</option>
+                      <option value="medium">中危</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label htmlFor="macro-note" className="block text-[10px] text-slate-400">
+                      备注 (可选)
+                    </label>
+                    <input
+                      id="macro-note"
+                      name="note"
+                      type="text"
+                      maxLength={500}
+                      placeholder="策略提示"
+                      value={macroNote}
+                      onChange={(e) => setMacroNote(e.target.value)}
+                      className="mt-0.5 w-full rounded-lg border border-white/15 bg-slate-900 px-2 py-1.5 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+                    />
+                  </div>
+                  <div className="flex items-end sm:col-span-1">
+                    <button
+                      type="submit"
+                      disabled={savingMacro}
+                      className="w-full rounded-lg bg-cyan-500/25 px-2 py-1.5 text-xs font-semibold text-cyan-100 ring-1 ring-cyan-400/40 transition hover:bg-cyan-500/35 disabled:opacity-50"
+                    >
+                      {savingMacro ? "保存..." : "+ 添加"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* 跨市场走势脉搏（昨晚至今币圈/期货/恒指）+ 交易时段风向标 */}
         {poolsResp?.macroPulse && poolsResp.macroPulse.length > 0 && (
           <div className="mt-3 rounded-xl border border-white/[0.08] bg-slate-950/60 p-2.5 space-y-2">
@@ -736,9 +1187,10 @@ export default function OkxXLayerPage() {
                       onChange={(e) => setCapitalUsd(Math.max(0, Number(e.target.value) || 0))}
                       className="w-28 rounded-lg border border-white/15 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white focus:border-cyan-400 focus:outline-none"
                     />
-                    {[500, 1000, 2000, 5000].map((v) => (
+                    {[500, 1000, 2000, 5000, 10000].map((v) => (
                       <button
                         key={v}
+                        type="button"
                         onClick={() => setCapitalUsd(v)}
                         className={`rounded-lg px-2 py-1.5 font-mono text-[11px] transition ${
                           capitalUsd === v
@@ -863,6 +1315,7 @@ export default function OkxXLayerPage() {
                   {(
                     [
                       ["live_top", "🏆 今日综合推荐"],
+                      ["rock_solid", "🛡️ 真稳健优先"],
                       ["recommended", "⭐ 静态精选"],
                       ["bias95", "🔥 95/5 躺吃"],
                       ["crypto247", "💎 币圈 7×24"],
@@ -872,10 +1325,13 @@ export default function OkxXLayerPage() {
                   ).map(([k, label]) => (
                     <button
                       key={k}
+                      type="button"
                       onClick={() => setGroupFilter(k)}
                       className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
                         groupFilter === k
-                          ? "bg-white/15 text-white ring-1 ring-white/20"
+                          ? k === "rock_solid"
+                            ? "bg-emerald-500/25 text-emerald-100 ring-1 ring-emerald-400/45"
+                            : "bg-white/15 text-white ring-1 ring-white/20"
                           : "bg-white/[0.03] text-slate-400 hover:bg-white/[0.07] hover:text-slate-200"
                       }`}
                     >
@@ -964,8 +1420,8 @@ export default function OkxXLayerPage() {
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-white/10 bg-slate-950/60 text-[11px] text-slate-400">
                     <tr>
-                      <th className="px-3 py-2.5">池子 / 实时评分与风控</th>
-                      <th className="px-2 py-2.5 text-right">折溢价 / 振幅ADR</th>
+                      <th className="px-3 py-2.5">池子 / 实时评分与稳健度</th>
+                      <th className="px-2 py-2.5 text-right">折溢价 / ADR · 30日波动</th>
                       <th className="px-2 py-2.5 text-right">集中 / 区间深度</th>
                       <th className="px-2 py-2.5 text-right">24h实测 / 推荐仓</th>
                       <th className="px-2 py-2.5 text-right">毛APR (LP+补)</th>
@@ -992,6 +1448,23 @@ export default function OkxXLayerPage() {
                         const sp = pool.spreadVsExtPct;
                         const scoreCls =
                           VERDICT_BADGE[pool.liveVerdict] || VERDICT_BADGE["观望择机"];
+                        const steadyMeta = pool.steadiness
+                          ? STEADINESS_BADGE[pool.steadiness.tier]
+                          : null;
+                        const calBadge = pool.calendar?.badge ?? null;
+                        const calCls =
+                          pool.calendar?.level === "danger"
+                            ? "border-rose-500/45 bg-rose-500/15 text-rose-200"
+                            : pool.calendar?.level === "warn"
+                              ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                              : "border-emerald-500/40 bg-emerald-500/15 text-emerald-200";
+                        const capStatus = pool.dynamicCapitalApr?.capacityStatus;
+                        const shareColorCls =
+                          capStatus === "OVERSIZED"
+                            ? "font-semibold text-rose-300"
+                            : capStatus === "TIGHT"
+                              ? "font-semibold text-amber-300"
+                              : "text-slate-400";
                         return (
                           <tr
                             key={pool.poolAddress}
@@ -1016,6 +1489,22 @@ export default function OkxXLayerPage() {
                                 >
                                   {pool.liveScore} {pool.liveVerdict}
                                 </span>
+                                {steadyMeta && pool.steadiness.tier !== "STABLE" && (
+                                  <span
+                                    className={`rounded border px-1.5 py-0 text-[9.5px] font-medium ${steadyMeta.cls}`}
+                                    title={pool.steadiness.reason}
+                                  >
+                                    {steadyMeta.label}
+                                  </span>
+                                )}
+                                {calBadge && (
+                                  <span
+                                    className={`rounded border px-1.5 py-0 text-[9.5px] font-medium ${calCls}`}
+                                    title={`财报日: ${pool.calendar?.nextEarningsDate ?? "暂无"} · 最近除息: ${pool.calendar?.lastExDivDate ?? "—"} · 下次除息: ${pool.calendar?.nextExDivDate ?? "—"}`}
+                                  >
+                                    {calBadge}
+                                  </span>
+                                )}
                                 {(pool.riskFlags || []).slice(0, 2).map((rf, idx) => (
                                   <span
                                     key={idx}
@@ -1032,7 +1521,14 @@ export default function OkxXLayerPage() {
                                 ))}
                               </div>
                               <div className="mt-0.5 text-[10px] text-slate-400">
-                                DEX {fmtPrice(pool.displayPrice || pool.unwrappedDexPrice)} {pool.displayQuoteSymbol} · OKX {fmtUsd(pool.okxDailyUsd, 0)}/d · 占 {plan.mySharePct.toFixed(1)}%
+                                DEX {fmtPrice(pool.displayPrice || pool.unwrappedDexPrice)} {pool.displayQuoteSymbol} · OKX {fmtUsd(pool.okxDailyUsd, 0)}/d ·{" "}
+                                <span
+                                  className={shareColorCls}
+                                  title={pool.dynamicCapitalApr?.dilutionWarning ?? undefined}
+                                >
+                                  占 {plan.mySharePct.toFixed(1)}%
+                                  {capStatus === "OVERSIZED" ? " (超容)" : ""}
+                                </span>
                               </div>
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono">
@@ -1059,6 +1555,21 @@ export default function OkxXLayerPage() {
                                     ? fmtPrice(pool.realExtPrice)
                                     : "—"}
                               </div>
+                              {(pool.span30dPct !== null || pool.annVol30dPct !== null) && (
+                                <div
+                                  className={`text-[9.5px] ${
+                                    pool.span30dPct !== null && pool.span30dPct <= 10
+                                      ? "text-emerald-300/90"
+                                      : pool.span30dPct !== null && pool.span30dPct >= 18
+                                        ? "text-amber-300/90"
+                                        : "text-slate-400"
+                                  }`}
+                                  title={`30日总振幅 ${pool.span30dPct ?? "—"}% · 30日年化波动 ${pool.annVol30dPct ?? "—"}% · 最大单日 ${pool.maxDayRet30dPct ?? "—"}%`}
+                                >
+                                  30日振幅 {pool.span30dPct !== null ? `${pool.span30dPct.toFixed(1)}%` : "—"} · 年化{" "}
+                                  {pool.annVol30dPct !== null ? `${pool.annVol30dPct.toFixed(0)}%` : "—"}
+                                </div>
+                              )}
                             </td>
                             <td className="px-2 py-2.5 text-right font-mono">
                               <div className="text-slate-200">
@@ -1243,6 +1754,441 @@ export default function OkxXLayerPage() {
                     </>
                   )}
                 </div>
+
+                {/* V4 稳定币脱锚归因与深度审计卡片（如 USDG-USDT V4） */}
+                {activeSelected.pool.stableV4Audit && (() => {
+                  const audit = activeSelected.pool.stableV4Audit;
+                  const bins = audit.tickBins || [];
+                  const maxBinDepth = Math.max(...bins.map((b) => b.depth1bpUsd), 1);
+                  const widthRows = [
+                    audit.aprByWidth.w1,
+                    audit.aprByWidth.w5,
+                    audit.aprByWidth.w10,
+                  ];
+                  return (
+                    <div className="rounded-xl border border-fuchsia-500/35 bg-slate-950/85 p-3 space-y-2.5 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="font-bold text-fuchsia-200">
+                          🔬 V4 稳定币脱锚归因与深度审计
+                        </span>
+                        <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                          <span className="rounded border border-fuchsia-400/40 bg-fuchsia-500/15 px-1.5 py-0.5 text-fuchsia-200">
+                            去泡沫 {audit.realisticScore}/100
+                          </span>
+                          <span className="text-slate-400">
+                            LP费 {audit.lpFeeBps}bp
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* 1. 三角锚定归因 */}
+                      <div
+                        className={`rounded-lg border p-2 space-y-1.5 ${
+                          audit.peg.cause === "BALANCED"
+                            ? "border-emerald-500/30 bg-emerald-500/[0.08]"
+                            : "border-amber-500/35 bg-amber-500/[0.09]"
+                        }`}
+                      >
+                        <div className="font-semibold text-white">
+                          🧭 三角锚定归因：{audit.peg.headline}
+                        </div>
+                        <div className="grid grid-cols-2 gap-x-2 gap-y-1 font-mono text-[10px] text-slate-300">
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">OKX USDC/USDT</span>
+                            <span>
+                              {audit.peg.okxUsdcUsdt !== null ? audit.peg.okxUsdcUsdt.toFixed(5) : "—"}
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">OKX USDT/USD</span>
+                            <span>
+                              {audit.peg.okxUsdtUsd !== null ? audit.peg.okxUsdtUsd.toFixed(5) : "—"}
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">Kraken USDT/USD</span>
+                            <span>
+                              {audit.peg.krakenUsdtUsd !== null ? audit.peg.krakenUsdtUsd.toFixed(5) : "—"}
+                            </span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">DEX vs CEX</span>
+                            <span
+                              className={
+                                audit.peg.dexVsCexSpreadBps !== null &&
+                                Math.abs(audit.peg.dexVsCexSpreadBps) >= 3
+                                  ? "font-semibold text-amber-300"
+                                  : "text-cyan-200"
+                              }
+                            >
+                              {audit.peg.dexVsCexSpreadBps !== null
+                                ? `${audit.peg.dexVsCexSpreadBps >= 0 ? "+" : ""}${audit.peg.dexVsCexSpreadBps.toFixed(1)}bp`
+                                : "—"}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 2. 24h 拥挤度与深度变化 */}
+                      <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-white/10 bg-slate-900/75 p-2 font-mono text-[10px]">
+                        <div>
+                          <div className="font-sans text-slate-400">当前 Tick vs 24h前</div>
+                          <div className="mt-0.5 text-white">
+                            {audit.currentTick}{" "}
+                            <span className="text-slate-400">
+                              vs {audit.tick24hAgo ?? "—"}
+                            </span>
+                            {audit.tickDelta24h !== null && (
+                              <span
+                                className={`ml-1 ${
+                                  Math.abs(audit.tickDelta24h) >= 3
+                                    ? "text-amber-300"
+                                    : "text-emerald-300"
+                                }`}
+                              >
+                                ({audit.tickDelta24h >= 0 ? "+" : ""}
+                                {audit.tickDelta24h}t)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-sans text-slate-400">1bp 深度 vs 24h前</div>
+                          <div className="mt-0.5 text-white">
+                            {fmtUsd(audit.depth1bpUsd, 0)}{" "}
+                            <span className="text-slate-400">
+                              / {audit.depth1bp24hAgoUsd !== null ? fmtUsd(audit.depth1bp24hAgoUsd, 0) : "—"}
+                            </span>
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-sans text-slate-400">24h 拥挤度占比</div>
+                          <div
+                            className={`mt-0.5 font-semibold ${
+                              audit.crowdingRatioPct !== null && audit.crowdingRatioPct < 35
+                                ? "text-amber-300"
+                                : "text-cyan-300"
+                            }`}
+                          >
+                            {audit.crowdingRatioPct !== null
+                              ? `${audit.crowdingRatioPct.toFixed(1)}%`
+                              : "—"}
+                            {audit.real24hFeeUsd !== null && (
+                              <span className="ml-1 font-normal text-slate-400">
+                                (24h费 {fmtUsd(audit.real24hFeeUsd, 1)})
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="font-sans text-slate-400">1-Tick 墙占比 / 主墙位</div>
+                          <div className="mt-0.5 text-emerald-300">
+                            {audit.oneTickWallSharePct.toFixed(1)}% · tick {audit.peakWallTick}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 3. 迷你逐 Tick 深度柱状图 */}
+                      {bins.length > 0 && (
+                        <div className="rounded-lg border border-white/10 bg-slate-900/70 p-2 space-y-1.5">
+                          <div className="flex items-center justify-between text-[10px]">
+                            <span className="text-slate-300 font-medium">
+                              逐 Tick 流动性墙分布（1bp 深度）
+                            </span>
+                            <span className="font-mono text-slate-400">
+                              主墙 {fmtUsd(audit.peakWallDepth1bpUsd, 0)} @ t={audit.peakWallTick}
+                            </span>
+                          </div>
+                          <div className="flex h-14 items-end gap-[2px] pt-1">
+                            {bins.map((b) => {
+                              const pct = Math.max(
+                                6,
+                                Math.round((b.depth1bpUsd / maxBinDepth) * 100)
+                              );
+                              const isPeak = b.tick === audit.peakWallTick;
+                              const barCls = b.isCurrent
+                                ? "bg-gradient-to-t from-fuchsia-500 to-cyan-400 ring-1 ring-cyan-300/80"
+                                : b.isAnchor24h
+                                  ? "bg-amber-400/80"
+                                  : isPeak
+                                    ? "bg-emerald-400/75"
+                                    : "bg-slate-600/75 hover:bg-slate-400/80";
+                              return (
+                                <div
+                                  key={b.tick}
+                                  className="flex h-full flex-1 flex-col justify-end"
+                                  title={`tick ${b.tick} · 价 ${b.price.toFixed(5)} · 1bp深度 ${fmtUsd(b.depth1bpUsd, 0)}${b.isCurrent ? " [当前Tick]" : ""}${b.isAnchor24h ? " [24h前]" : ""}${isPeak ? " [主墙]" : ""}`}
+                                >
+                                  <div
+                                    style={{ height: `${pct}%` }}
+                                    className={`w-full rounded-t-[2px] transition-all ${barCls}`}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center justify-between font-mono text-[9.5px] text-slate-400">
+                            <span>t={bins[0]?.tick}</span>
+                            <div className="flex items-center gap-2 font-sans">
+                              <span className="inline-flex items-center gap-1 text-cyan-300">
+                                <span className="inline-block h-2 w-2 rounded-sm bg-gradient-to-t from-fuchsia-500 to-cyan-400" />
+                                当前({audit.currentTick})
+                              </span>
+                              <span className="inline-flex items-center gap-1 text-amber-300">
+                                <span className="inline-block h-2 w-2 rounded-sm bg-amber-400/80" />
+                                24h前
+                              </span>
+                              <span className="inline-flex items-center gap-1 text-emerald-300">
+                                <span className="inline-block h-2 w-2 rounded-sm bg-emerald-400/75" />
+                                主墙
+                              </span>
+                            </div>
+                            <span>t={bins[bins.length - 1]?.tick}</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* 4. 1-Tick / 5-Tick / 10-Tick 三档真实 APR 表 */}
+                      <div className="overflow-x-auto rounded-lg border border-white/10 bg-slate-900/70">
+                        <div className="flex items-center justify-between border-b border-white/10 px-2 py-1 text-[10px]">
+                          <span className="font-semibold text-slate-200">
+                            三档宽度实算 APR（按本金 {fmtUsd(audit.capitalUsd, 0)}）
+                          </span>
+                          <span className="font-mono text-slate-400">
+                            回锚磨损 {audit.reversionDragBps.toFixed(1)}bp
+                            {audit.breakevenDays10Tick !== null &&
+                              ` · 10t回本≈${audit.breakevenDays10Tick.toFixed(1)}天`}
+                          </span>
+                        </div>
+                        <table className="w-full text-right font-mono text-[10px]">
+                          <thead className="border-b border-white/[0.07] text-slate-400">
+                            <tr>
+                              <th className="px-2 py-1 text-left font-sans">宽度</th>
+                              <th className="px-1.5 py-1 font-sans">占池</th>
+                              <th className="px-1.5 py-1 font-sans">补贴APR</th>
+                              <th className="px-1.5 py-1 font-sans">手续费</th>
+                              <th className="px-1.5 py-1 font-sans">合计APR</th>
+                              <th className="px-2 py-1 font-sans text-amber-300">回流拥挤后补</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/[0.05]">
+                            {widthRows.map((row) => (
+                              <tr key={row.widthTicks} className="hover:bg-white/[0.03]">
+                                <td className="px-2 py-1 text-left font-semibold text-white">
+                                  {row.widthTicks}-Tick
+                                </td>
+                                <td className="px-1.5 py-1 text-slate-300">
+                                  {row.sharePct.toFixed(2)}%
+                                </td>
+                                <td className="px-1.5 py-1 text-emerald-300">
+                                  {row.bonusAprPct.toFixed(1)}%
+                                </td>
+                                <td className="px-1.5 py-1 text-cyan-300">
+                                  {row.feeAprPct.toFixed(1)}%
+                                </td>
+                                <td className="px-1.5 py-1 font-bold text-white">
+                                  {row.totalApr.toFixed(1)}%
+                                </td>
+                                <td className="px-2 py-1 font-semibold text-amber-300">
+                                  {row.normalCrowdedBonusAprPct.toFixed(1)}%
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+
+                      {/* 5. 实战操作建议 */}
+                      {audit.tacticalAdvice && audit.tacticalAdvice.length > 0 && (
+                        <div className="rounded-lg border border-cyan-500/25 bg-cyan-500/[0.06] p-2 space-y-1">
+                          <div className="font-semibold text-cyan-200">💡 实战操作建议</div>
+                          <ul className="space-y-0.5 text-[10.5px] leading-relaxed text-slate-200">
+                            {audit.tacticalAdvice.map((tip, idx) => (
+                              <li key={idx} className="flex items-start gap-1.5">
+                                <span className="text-cyan-400">•</span>
+                                <span>{tip}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                {/* 非稳定币池：30日稳健度与事件日历诊断卡片 */}
+                {!activeSelected.pool.stableV4Audit && !activeSelected.pool.isStablePair && (
+                  <div className="rounded-xl border border-white/10 bg-slate-950/75 p-3 space-y-2 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="font-bold text-slate-200">
+                        🛡️ 30日稳健度与事件日历诊断
+                      </span>
+                      {activeSelected.pool.steadiness && (
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                            STEADINESS_BADGE[activeSelected.pool.steadiness.tier]?.cls ||
+                            "border-slate-500/40 bg-slate-700/30 text-slate-200"
+                          }`}
+                        >
+                          {activeSelected.pool.steadiness.label}
+                          {activeSelected.pool.steadiness.scoreDelta !== 0
+                            ? ` (${activeSelected.pool.steadiness.scoreDelta > 0 ? "+" : ""}${activeSelected.pool.steadiness.scoreDelta}分)`
+                            : ""}
+                        </span>
+                      )}
+                    </div>
+
+                    {activeSelected.pool.steadiness?.reason && (
+                      <p className="text-[10.5px] leading-relaxed text-slate-300">
+                        {activeSelected.pool.steadiness.reason}
+                      </p>
+                    )}
+
+                    {/* 30日波动核心指标 */}
+                    <div className="grid grid-cols-4 gap-1.5 rounded-lg border border-white/[0.07] bg-slate-900/75 p-2 font-mono text-[10px]">
+                      <div>
+                        <div className="font-sans text-[9.5px] text-slate-400">30日年化波动</div>
+                        <div className="mt-0.5 font-semibold text-white">
+                          {activeSelected.pool.annVol30dPct !== null
+                            ? `${activeSelected.pool.annVol30dPct.toFixed(1)}%`
+                            : "—"}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="font-sans text-[9.5px] text-slate-400">30日总振幅</div>
+                        <div
+                          className={`mt-0.5 font-semibold ${
+                            activeSelected.pool.span30dPct !== null &&
+                            activeSelected.pool.span30dPct <= 10
+                              ? "text-emerald-300"
+                              : activeSelected.pool.span30dPct !== null &&
+                                  activeSelected.pool.span30dPct >= 18
+                                ? "text-amber-300"
+                                : "text-white"
+                          }`}
+                        >
+                          {activeSelected.pool.span30dPct !== null
+                            ? `${activeSelected.pool.span30dPct.toFixed(1)}%`
+                            : "—"}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="font-sans text-[9.5px] text-slate-400">最大单日</div>
+                        <div className="mt-0.5 font-semibold text-slate-200">
+                          {activeSelected.pool.maxDayRet30dPct !== null
+                            ? `${activeSelected.pool.maxDayRet30dPct.toFixed(2)}%`
+                            : "—"}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="font-sans text-[9.5px] text-slate-400">近5日涨跌</div>
+                        <div
+                          className={`mt-0.5 font-semibold ${
+                            activeSelected.pool.ret5dPct === null
+                              ? "text-slate-400"
+                              : activeSelected.pool.ret5dPct >= 0
+                                ? "text-emerald-300"
+                                : "text-rose-300"
+                          }`}
+                        >
+                          {activeSelected.pool.ret5dPct !== null
+                            ? `${activeSelected.pool.ret5dPct >= 0 ? "+" : ""}${activeSelected.pool.ret5dPct.toFixed(2)}%`
+                            : "—"}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 个股财报日 & 除息日日历 */}
+                    {activeSelected.pool.calendar && (
+                      <div className="rounded-lg border border-white/[0.07] bg-slate-900/70 p-2 space-y-1 text-[10px]">
+                        <div className="flex items-center justify-between">
+                          <span className="text-slate-400">
+                            📆 财报与除息日历 ({activeSelected.pool.calendar.ticker})
+                          </span>
+                          {activeSelected.pool.calendar.badge && (
+                            <span
+                              className={`rounded border px-1.5 py-0 font-medium ${
+                                activeSelected.pool.calendar.level === "danger"
+                                  ? "border-rose-500/45 bg-rose-500/15 text-rose-200"
+                                  : activeSelected.pool.calendar.level === "warn"
+                                    ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                                    : "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                              }`}
+                            >
+                              {activeSelected.pool.calendar.badge}
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px] text-slate-300">
+                          <div>
+                            <span className="font-sans text-slate-500">财报日：</span>
+                            {activeSelected.pool.calendar.nextEarningsDate
+                              ? `${activeSelected.pool.calendar.nextEarningsDate}${
+                                  activeSelected.pool.calendar.daysToNextEarnings !== null
+                                    ? ` (D-${activeSelected.pool.calendar.daysToNextEarnings})`
+                                    : ""
+                                }`
+                              : "暂无"}
+                          </div>
+                          <div>
+                            <span className="font-sans text-slate-500">最近除息：</span>
+                            {activeSelected.pool.calendar.lastExDivDate
+                              ? `${activeSelected.pool.calendar.lastExDivDate}${
+                                  activeSelected.pool.calendar.daysSinceLastExDiv !== null
+                                    ? ` (${activeSelected.pool.calendar.daysSinceLastExDiv}天前)`
+                                    : ""
+                                }`
+                              : "—"}
+                          </div>
+                          <div>
+                            <span className="font-sans text-slate-500">下次除息：</span>
+                            {activeSelected.pool.calendar.nextExDivDate
+                              ? `${activeSelected.pool.calendar.nextExDivDate}${
+                                  activeSelected.pool.calendar.daysToNextExDiv !== null
+                                    ? ` (D-${activeSelected.pool.calendar.daysToNextExDiv})`
+                                    : ""
+                                }`
+                              : "—"}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 当前本金稀释度 */}
+                    {activeSelected.pool.dynamicCapitalApr && (
+                      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-white/[0.07] bg-slate-900/70 px-2 py-1.5 text-[10.5px]">
+                        <span className="text-slate-400">
+                          当前本金稀释度 ({fmtUsd(activeSelected.pool.dynamicCapitalApr.capitalUsd, 0)})
+                        </span>
+                        <div className="flex items-center gap-1.5 font-mono">
+                          <span className="text-slate-200">
+                            稀释 {activeSelected.pool.dynamicCapitalApr.dilutionPct.toFixed(1)}%
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0 font-sans text-[10px] font-semibold ${
+                              activeSelected.pool.dynamicCapitalApr.capacityStatus === "OVERSIZED"
+                                ? "border-rose-500/45 bg-rose-500/15 text-rose-200"
+                                : activeSelected.pool.dynamicCapitalApr.capacityStatus === "TIGHT"
+                                  ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                                  : "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
+                            }`}
+                          >
+                            {activeSelected.pool.dynamicCapitalApr.capacityStatus === "OVERSIZED"
+                              ? "超容 (OVERSIZED)"
+                              : activeSelected.pool.dynamicCapitalApr.capacityStatus === "TIGHT"
+                                ? "略紧 (TIGHT)"
+                                : "舒适 (COMFORTABLE)"}
+                          </span>
+                        </div>
+                        {activeSelected.pool.dynamicCapitalApr.dilutionWarning && (
+                          <div className="w-full text-[10px] text-amber-200/90">
+                            ⚠️ {activeSelected.pool.dynamicCapitalApr.dilutionWarning}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* 精确下界 / 上界价格（带一键复制） */}
                 <div className="rounded-xl border border-white/10 bg-slate-950/70 p-3 space-y-2.5">
