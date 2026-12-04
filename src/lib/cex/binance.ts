@@ -283,13 +283,16 @@ export async function getLiveCexSnapshot(force = false) {
     return !c || now - c.ts > 15_000;
   });
 
-  // 并行拉取美股/港股/欧股实时股价（共享 3 分钟 Yahoo 缓存 + 30 分钟包装乘数缓存，最多等 2.5s 防阻塞）
+  // 并行拉取美股/港股/欧股实时股价（冷启动放宽至 5s 防首次 Yahoo+RPC 超时返回空表；热缓存 1.8s 内秒返）
+  const hasWarmRwa =
+    !!_lastSnapshotData && Object.keys(_lastSnapshotData.rwaQuotesByAddr || {}).length > 0;
+  const rwaTimeoutMs = hasWarmRwa ? 1800 : 5000;
   const rwaPromise: Promise<{
     byAddr: Record<string, LiveRwaStockQuote>;
     byBase: Record<string, LiveRwaStockQuote>;
   } | null> = Promise.race([
     getLiveRwaStockQuotes().catch(() => null),
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), rwaTimeoutMs)),
   ]);
 
   if (need24hr && symbols.length > 0) {

@@ -822,11 +822,10 @@ function formatUtc8MmDdHhMm(tsSec: number): string {
 async function fetchPerpStockQuotes247(force = false): Promise<Record<string, PerpStockQuote>> {
   const cache = getCache();
   const now = Date.now();
-  if (
-    !force &&
-    Object.keys(cache.perpStock).length > 0 &&
-    now - cache.perpStockFetchedAt < PERP_STOCK_TTL_MS
-  ) {
+  const hasCached = Object.keys(cache.perpStock).length > 0;
+  // 若有缓存按 20s 刷新；若上次全失败为空，退避 60s 防止被墙/慢节点反复阻塞每次请求
+  const ttlMs = hasCached ? PERP_STOCK_TTL_MS : 60_000;
+  if (!force && cache.perpStockFetchedAt > 0 && now - cache.perpStockFetchedAt < ttlMs) {
     return cache.perpStock;
   }
   if (!force && cache.perpStockInflight) {
@@ -837,7 +836,7 @@ async function fetchPerpStockQuotes247(force = false): Promise<Record<string, Pe
     const out: Record<string, PerpStockQuote> = {};
     const nowSec = Math.floor(Date.now() / 1000);
 
-    const fetchJson = async (url: string, init?: RequestInit, timeoutMs = 4500): Promise<any> => {
+    const fetchJson = async (url: string, init?: RequestInit, timeoutMs = 2200): Promise<any> => {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
@@ -909,9 +908,10 @@ async function fetchPerpStockQuotes247(force = false): Promise<Record<string, Pe
       };
     }
 
+    // 无论成功或失败都刷新时间戳（空结果自动退避 60s），绝不让慢节点拖死后续请求
+    cache.perpStockFetchedAt = Date.now();
     if (Object.keys(out).length > 0) {
       cache.perpStock = out;
-      cache.perpStockFetchedAt = Date.now();
     }
     return Object.keys(out).length > 0 ? out : cache.perpStock;
   };
@@ -994,21 +994,30 @@ async function fetchRealStockQuotesAndMacro(force = false): Promise<{
 }> {
   const cache = getCache();
   const now = Date.now();
+  // 后台刷新永续价，严禁阻塞 Yahoo 热缓存或拖超时 `/api/cex-quote`
   const perpPromise = fetchPerpStockQuotes247(force).catch(() => cache.perpStock);
+  const cappedPerp = (ms: number) =>
+    Promise.race([
+      perpPromise,
+      new Promise<Record<string, PerpStockQuote>>((resolve) =>
+        setTimeout(() => resolve(cache.perpStock), ms)
+      ),
+    ]);
 
   if (
     !force &&
     Object.keys(cache.yfLive.quotes).length > 0 &&
     now - cache.yfLiveFetchedAt < YF_LIVE_TTL_MS
   ) {
-    const perpMap = await perpPromise;
+    // 命中热缓存时最多等 400ms 拿最新永续价，超时直接用现有 cache.perpStock（后台继续更新，零阻塞）
+    const perpMap = await cappedPerp(400);
     return {
       quotes: mergeRwaQuotesWithPerp247(cache.yfLive.quotes, perpMap),
       macroFutures: cache.yfLive.macroFutures,
     };
   }
   if (!force && cache.yfLiveInflight) {
-    const [yfRes, perpMap] = await Promise.all([cache.yfLiveInflight, perpPromise]);
+    const [yfRes, perpMap] = await Promise.all([cache.yfLiveInflight, cappedPerp(1200)]);
     return {
       quotes: mergeRwaQuotesWithPerp247(yfRes.quotes, perpMap),
       macroFutures: yfRes.macroFutures,
@@ -1042,13 +1051,13 @@ async function fetchRealStockQuotesAndMacro(force = false): Promise<{
 
     const nowSec = Math.floor(Date.now() / 1000);
 
-    const rawList = await mapConcurrent(uniqueTickers, 12, async (ticker): Promise<RawYf | null> => {
+    const rawList = await mapConcurrent(uniqueTickers, 16, async (ticker): Promise<RawYf | null> => {
       const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 7000);
+      const t = setTimeout(() => ctrl.abort(), 4500);
       try {
         const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
           ticker
-        )}?interval=2m&range=1d&includePrePost=true`;
+        )}?interval=5m&range=1d&includePrePost=true`;
         const res = await fetch(url, {
           headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
           signal: ctrl.signal,
@@ -1197,7 +1206,7 @@ async function fetchRealStockQuotesAndMacro(force = false): Promise<{
   const task = run();
   cache.yfLiveInflight = task;
   try {
-    const [yfRes, perpMap] = await Promise.all([task, perpPromise]);
+    const [yfRes, perpMap] = await Promise.all([task, cappedPerp(1500)]);
     return {
       quotes: mergeRwaQuotesWithPerp247(yfRes.quotes, perpMap),
       macroFutures: yfRes.macroFutures,
