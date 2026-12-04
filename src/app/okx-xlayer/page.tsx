@@ -2234,27 +2234,41 @@ export default function OkxXLayerPage() {
                           {activeSelected.pool.spreadVsRegularPct !== null &&
                             ` (${activeSelected.pool.spreadVsRegularPct >= 0 ? "+" : ""}${activeSelected.pool.spreadVsRegularPct.toFixed(2)}%)`}
                         </span>
-                        <span className="text-cyan-300">
+                        <span className={activeSelected.pool.realQuoteStale ? "text-amber-300/80" : "text-cyan-300"}>
                           {activeSelected.pool.realExtSession === "POST"
                             ? "盘后"
                             : activeSelected.pool.realExtSession === "PRE"
                               ? "盘前"
-                              : activeSelected.pool.realExtSession === "24/7"
-                                ? "现货"
-                                : "最新"}
+                              : activeSelected.pool.realExtSession === "OVERNIGHT"
+                                ? activeSelected.pool.realQuoteSource === "hyperliquid"
+                                  ? "夜盘·HL永续"
+                                  : "夜盘·OKX永续"
+                                : activeSelected.pool.realExtSession === "CLOSED"
+                                  ? "已休市旧价"
+                                  : activeSelected.pool.realExtSession === "24/7"
+                                    ? "现货"
+                                    : "最新"}
                           ：{fmtPrice(activeSelected.pool.realExtPrice)}
                           {activeSelected.pool.realExtTime ? ` (${activeSelected.pool.realExtTime})` : ""}
                         </span>
                       </div>
-                      {activeSelected.pool.spreadVsExtPct <= -Math.max(0.5, activeSelected.plan.marginUpPct) && (
-                        <div className="rounded bg-emerald-500/15 px-2 py-1 text-[10px] text-emerald-200">
-                          ⚡ 链上折价 {Math.abs(activeSelected.pool.spreadVsExtPct).toFixed(2)}% &gt; 你的上界余量 +{activeSelected.plan.marginUpPct.toFixed(2)}%：开盘套利极易瞬间拉穿你的上界停工，建议把上界放宽！
+                      {activeSelected.pool.realQuoteStale ? (
+                        <div className="rounded bg-slate-800/80 px-2 py-1 text-[10px] text-slate-300">
+                          🌙 当前标的休市且无 24/7 永续参考，以上为停盘旧价，暂不作开盘套利判断。
                         </div>
-                      )}
-                      {activeSelected.pool.spreadVsExtPct >= 0.8 && (
-                        <div className="rounded bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200">
-                          ⚠️ 链上溢价 +{activeSelected.pool.spreadVsExtPct.toFixed(2)}%：开盘套利可能砸盘回归，95/5 会向下多接 RWA，慎选过窄！
-                        </div>
+                      ) : (
+                        <>
+                          {activeSelected.pool.spreadVsExtPct <= -Math.max(0.5, activeSelected.plan.marginUpPct) && (
+                            <div className="rounded bg-emerald-500/15 px-2 py-1 text-[10px] text-emerald-200">
+                              ⚡ 链上折价 {Math.abs(activeSelected.pool.spreadVsExtPct).toFixed(2)}% &gt; 你的上界余量 +{activeSelected.plan.marginUpPct.toFixed(2)}%：开盘套利极易瞬间拉穿你的上界停工，建议把上界放宽！
+                            </div>
+                          )}
+                          {activeSelected.pool.spreadVsExtPct >= 0.8 && (
+                            <div className="rounded bg-rose-500/15 px-2 py-1 text-[10px] text-rose-200">
+                              ⚠️ 链上溢价 +{activeSelected.pool.spreadVsExtPct.toFixed(2)}%：开盘套利可能砸盘回归，95/5 会向下多接 RWA，慎选过窄！
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   )}

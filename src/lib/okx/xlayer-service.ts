@@ -159,12 +159,14 @@ export interface OkxLivePoolMetrics extends OkxXLayerPoolMeta {
   unwrappedDexPrice: number;
   displayBaseSymbol: string;
   displayQuoteSymbol: string;
-  /** 真实股票/ETF 行情比对（来自 Yahoo Finance，含常规盘与盘前/盘后报价） */
+  /** 真实股票/ETF 行情比对（Yahoo Finance 官方盘前/盘中/盘后 + Hyperliquid/OKX 24/7 永续夜盘无缝接管） */
   realStockTicker: string | null;
   realMarket: "US" | "HK" | "EU" | "ETF" | "CRYPTO" | null;
   realRegularPrice: number | null;
   realExtPrice: number | null;
-  realExtSession: "PRE" | "POST" | "REGULAR" | "24/7" | null;
+  realExtSession: "PRE" | "POST" | "REGULAR" | "OVERNIGHT" | "CLOSED" | "24/7" | null;
+  realQuoteSource?: "yahoo" | "hyperliquid" | "okx_perp" | "crypto" | null;
+  realQuoteStale?: boolean;
   realExtTime: string | null;
   /** 链上原股 DEX 价 vs 真实常规盘/盘前盘后的精准折溢价 (%)：正=链上溢价(易砸)，负=链上折价(易拉) */
   spreadVsRegularPct: number | null;
@@ -266,14 +268,29 @@ interface GeckoPoolStat {
   chg6hPct: number | null;
 }
 
+export type StockQuoteSession = "PRE" | "POST" | "REGULAR" | "OVERNIGHT" | "CLOSED";
+export type StockQuoteSource = "yahoo" | "hyperliquid" | "okx_perp";
+
 interface RealStockQuoteUsd {
   ticker: string;
   market: "US" | "HK" | "EU" | "ETF";
   regUsd: number;
   extUsd: number;
-  session: "PRE" | "POST" | "REGULAR";
+  prevCloseUsd: number;
+  session: StockQuoteSession;
+  quoteSource: StockQuoteSource;
+  isStale: boolean;
+  extTs: number;
   extTime: string | null;
   chgPct: number | null;
+}
+
+interface PerpStockQuote {
+  priceUsd: number;
+  prevPriceUsd: number;
+  source: "hyperliquid" | "okx_perp";
+  vol24hUsd: number;
+  tsSec: number;
 }
 
 interface HistVolEntry {
@@ -326,6 +343,9 @@ interface CacheBox {
     quotes: Record<string, RealStockQuoteUsd>;
     macroFutures: MacroAssetPulse[];
   }> | null;
+  perpStock: Record<string, PerpStockQuote>;
+  perpStockFetchedAt: number;
+  perpStockInflight: Promise<Record<string, PerpStockQuote>> | null;
   yfHistMap: Record<string, HistVolEntry>;
   yfHistFetchedAt: number;
 }
@@ -335,7 +355,8 @@ const CACHE_TTL_MS = 60_000;
 const GT_TTL_MS = 90_000;
 const CRYPTO_1H_TTL_MS = 90_000;
 const OKX_EVENT_TTL_MS = 3 * 60_000;
-const YF_LIVE_TTL_MS = 3 * 60_000;
+const YF_LIVE_TTL_MS = 2 * 60_000;
+const PERP_STOCK_TTL_MS = 20_000;
 const HIST_VOL_TTL_MS = 30 * 60_000;
 const MULT_TTL_MS = 30 * 60_000;
 
@@ -361,6 +382,9 @@ function getCache(): CacheBox {
       yfLive: { quotes: {}, macroFutures: [] },
       yfLiveFetchedAt: 0,
       yfLiveInflight: null,
+      perpStock: {},
+      perpStockFetchedAt: 0,
+      perpStockInflight: null,
       yfHistMap: {},
       yfHistFetchedAt: 0,
     } as CacheBox;
@@ -370,6 +394,11 @@ function getCache(): CacheBox {
   }
   if (!g[GLOBAL_KEY].okxEvent.investments) {
     g[GLOBAL_KEY].okxEvent.investments = [];
+  }
+  if (!g[GLOBAL_KEY].perpStock) {
+    g[GLOBAL_KEY].perpStock = {};
+    g[GLOBAL_KEY].perpStockFetchedAt = 0;
+    g[GLOBAL_KEY].perpStockInflight = null;
   }
   return g[GLOBAL_KEY] as CacheBox;
 }
@@ -779,185 +808,400 @@ const MACRO_YF_SPECS: Array<{ ticker: string; symbol: string; label: string; cat
   { ticker: "^HSI", symbol: "^HSI", label: "恒生指数", category: "INDEX" },
 ];
 
-/** 并行从 Yahoo Finance 拉取全部美股/港股/欧股实时报价（含盘前/盘后）+ 5 大宏观期货风向标（3 分钟缓存，singleflight 去重）。 */
+const YAHOO_STALE_SEC = 20 * 60;
+
+function formatUtc8MmDdHhMm(tsSec: number): string {
+  return new Date(tsSec * 1000 + 8 * 3600_000).toISOString().replace("T", " ").slice(5, 16);
+}
+
+/**
+ * 并行拉取 24/7 股票永续实时报价（20 秒缓存，singleflight 去重）：
+ *  1. 首选 Hyperliquid HIP-3 `xyz` DEX（USDC 本位、深度千万~数亿美元、与美股盘前偏差仅数美分，覆盖核心美股 + SPCX/ANT）
+ *  2. 次选 OKX CEX `*-USDT-SWAP`（用 OKX `USDC-USDT` 实时汇率折算回真实 USD，补齐 QQQ/SPY/KO/MCD/JNJ/GS/V/PDD/JD）
+ */
+async function fetchPerpStockQuotes247(force = false): Promise<Record<string, PerpStockQuote>> {
+  const cache = getCache();
+  const now = Date.now();
+  if (
+    !force &&
+    Object.keys(cache.perpStock).length > 0 &&
+    now - cache.perpStockFetchedAt < PERP_STOCK_TTL_MS
+  ) {
+    return cache.perpStock;
+  }
+  if (!force && cache.perpStockInflight) {
+    return cache.perpStockInflight;
+  }
+
+  const run = async (): Promise<Record<string, PerpStockQuote>> => {
+    const out: Record<string, PerpStockQuote> = {};
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const fetchJson = async (url: string, init?: RequestInit, timeoutMs = 4500): Promise<any> => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const res = await fetch(url, { ...init, signal: ctrl.signal, cache: "no-store" });
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(t);
+      }
+    };
+
+    const [hlRaw, okxSwaps, okxUsdcUsdt] = await Promise.all([
+      fetchJson("https://api.hyperliquid.xyz/info", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "metaAndAssetCtxs", dex: "xyz" }),
+      }),
+      fetchJson("https://www.okx.com/api/v5/market/tickers?instType=SWAP"),
+      fetchJson("https://www.okx.com/api/v5/market/ticker?instId=USDC-USDT"),
+    ]);
+
+    // 1. OKX CEX USDT/USD 锚定校正（1 USDC = usdtPerUsd USDT，消除 USDT 折价偏差）
+    const usdtPerUsdRaw = Number(okxUsdcUsdt?.data?.[0]?.last);
+    const usdtPerUsd =
+      Number.isFinite(usdtPerUsdRaw) && usdtPerUsdRaw >= 0.97 && usdtPerUsdRaw <= 1.03
+        ? usdtPerUsdRaw
+        : 1;
+
+    // 先写入 OKX 股票永续，随后由更高深度且 USDC 本位的 Hyperliquid xyz 优先覆盖
+    const rwaKeys = new Set(Object.keys(RWA_YAHOO_TICKERS));
+    for (const d of okxSwaps?.data || []) {
+      const m = /^([A-Z0-9]+)-USDT-SWAP$/.exec(String(d?.instId || ""));
+      if (!m) continue;
+      const sym = m[1];
+      if (!rwaKeys.has(sym)) continue;
+      const last = Number(d.last);
+      if (!Number.isFinite(last) || last <= 0) continue;
+      const tsMs = Number(d.ts) || 0;
+      if (tsMs > 0 && Date.now() - tsMs > 24 * 3600_000) continue;
+      const open24h = Number(d.open24h || d.sodUtc0) || 0;
+      out[sym] = {
+        priceUsd: last / usdtPerUsd,
+        prevPriceUsd: open24h > 0 ? open24h / usdtPerUsd : 0,
+        source: "okx_perp",
+        vol24hUsd: Number(d.volCcy24h) || 0,
+        tsSec: tsMs > 0 ? Math.floor(tsMs / 1000) : nowSec,
+      };
+    }
+
+    // 2. Hyperliquid HIP-3 xyz 股票永续（仅采纳日成交额 >= $10,000 的活跃合约，过滤死盘如 xyz:TENCENT）
+    const universe: any[] = Array.isArray(hlRaw?.[0]?.universe) ? hlRaw[0].universe : [];
+    const ctxs: any[] = Array.isArray(hlRaw?.[1]) ? hlRaw[1] : [];
+    for (let i = 0; i < universe.length && i < ctxs.length; i++) {
+      const sym = String(universe[i]?.name || "").replace(/^xyz:/i, "").toUpperCase();
+      if (!rwaKeys.has(sym)) continue;
+      const ctx = ctxs[i];
+      const volUsd = Number(ctx?.dayNtlVlm) || 0;
+      const markPx = Number(ctx?.markPx || ctx?.midPx || ctx?.oraclePx);
+      if (!Number.isFinite(markPx) || markPx <= 0 || volUsd < 10_000) continue;
+      const prevDayPx = Number(ctx?.prevDayPx) || 0;
+      out[sym] = {
+        priceUsd: markPx,
+        prevPriceUsd: prevDayPx > 0 ? prevDayPx : 0,
+        source: "hyperliquid",
+        vol24hUsd: volUsd,
+        tsSec: nowSec,
+      };
+    }
+
+    if (Object.keys(out).length > 0) {
+      cache.perpStock = out;
+      cache.perpStockFetchedAt = Date.now();
+    }
+    return Object.keys(out).length > 0 ? out : cache.perpStock;
+  };
+
+  const task = run();
+  cache.perpStockInflight = task;
+  try {
+    return await task;
+  } finally {
+    if (cache.perpStockInflight === task) cache.perpStockInflight = null;
+  }
+}
+
+/**
+ * 将 Yahoo 官方股价与 24/7 永续股票行情按时段无缝拼接：
+ *  - 官方盘前 / 盘中 / 盘后（且最新成交距今 ≤ 20 分钟）：保持 Yahoo 官方成交价
+ *  - 美股夜盘 / 周末休市 / Yahoo 停更超过 20 分钟 / 未上市独角兽（SPCX、ANT）：自动切换 Hyperliquid xyz / OKX 永续实时价
+ *  - 既停盘又无 24/7 永续覆盖（如 SLV/BRK.B/港股欧股休市）：明确标为 `CLOSED` + `isStale: true`，避免误报套利目标
+ */
+function mergeRwaQuotesWithPerp247(
+  yfQuotes: Record<string, RealStockQuoteUsd>,
+  perpMap: Record<string, PerpStockQuote>
+): Record<string, RealStockQuoteUsd> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const merged: Record<string, RealStockQuoteUsd> = {};
+
+  for (const [cleanKey, meta] of Object.entries(RWA_YAHOO_TICKERS)) {
+    const yq = yfQuotes[cleanKey];
+    const pq = perpMap[cleanKey] || perpMap[meta.ticker];
+
+    const yfFresh =
+      !!yq &&
+      yq.extUsd > 0 &&
+      !yq.isStale &&
+      yq.session !== "CLOSED" &&
+      yq.extTs > 0 &&
+      nowSec - yq.extTs <= YAHOO_STALE_SEC;
+
+    if (yfFresh && yq) {
+      merged[cleanKey] = yq;
+      continue;
+    }
+
+    if (pq && pq.priceUsd > 0) {
+      const refPrev = yq?.prevCloseUsd && yq.prevCloseUsd > 0 ? yq.prevCloseUsd : pq.prevPriceUsd;
+      const chgPct =
+        refPrev > 0 ? Number((((pq.priceUsd - refPrev) / refPrev) * 100).toFixed(2)) : yq?.chgPct ?? null;
+      merged[cleanKey] = {
+        ticker: meta.ticker,
+        market: meta.market,
+        regUsd: yq?.regUsd && yq.regUsd > 0 ? yq.regUsd : pq.priceUsd,
+        extUsd: pq.priceUsd,
+        prevCloseUsd: refPrev,
+        session: "OVERNIGHT",
+        quoteSource: pq.source,
+        isStale: false,
+        extTs: pq.tsSec,
+        extTime: formatUtc8MmDdHhMm(pq.tsSec),
+        chgPct,
+      };
+      continue;
+    }
+
+    if (yq && yq.extUsd > 0) {
+      merged[cleanKey] = {
+        ...yq,
+        session: "CLOSED",
+        isStale: true,
+      };
+    }
+  }
+
+  return merged;
+}
+
+/** 并行从 Yahoo Finance 拉取全部美股/港股/欧股实时报价（含盘前/盘后）+ 24/7 永续夜盘接管 + 5 大宏观期货风向标。 */
 async function fetchRealStockQuotesAndMacro(force = false): Promise<{
   quotes: Record<string, RealStockQuoteUsd>;
   macroFutures: MacroAssetPulse[];
 }> {
   const cache = getCache();
   const now = Date.now();
+  const perpPromise = fetchPerpStockQuotes247(force).catch(() => cache.perpStock);
+
   if (
     !force &&
     Object.keys(cache.yfLive.quotes).length > 0 &&
     now - cache.yfLiveFetchedAt < YF_LIVE_TTL_MS
   ) {
-    return cache.yfLive;
+    const perpMap = await perpPromise;
+    return {
+      quotes: mergeRwaQuotesWithPerp247(cache.yfLive.quotes, perpMap),
+      macroFutures: cache.yfLive.macroFutures,
+    };
   }
   if (!force && cache.yfLiveInflight) {
-    return cache.yfLiveInflight;
-  }
-
-  const run = async () => {
-
-  const uniqueTickers = Array.from(
-    new Set([
-      ...Object.values(RWA_YAHOO_TICKERS).map((x) => x.ticker),
-      ...MACRO_YF_SPECS.map((x) => x.ticker),
-      "HKD=X",
-      "EURUSD=X",
-      "GBPUSD=X",
-    ])
-  );
-
-  interface RawYf {
-    ticker: string;
-    currency: string;
-    reg: number;
-    ext: number;
-    prevClose: number;
-    dayHigh: number;
-    dayLow: number;
-    session: "PRE" | "POST" | "REGULAR";
-    extTime: string | null;
-  }
-
-  const rawList = await mapConcurrent(uniqueTickers, 12, async (ticker): Promise<RawYf | null> => {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 7000);
-    try {
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-        ticker
-      )}?interval=15m&range=1d&includePrePost=true`;
-      const res = await fetch(url, {
-        headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
-        signal: ctrl.signal,
-        cache: "no-store",
-      });
-      if (!res.ok) return null;
-      const j = await res.json();
-      const result = j?.chart?.result?.[0];
-      const meta = result?.meta;
-      const reg = Number(meta?.regularMarketPrice);
-      if (!Number.isFinite(reg) || reg <= 0) return null;
-
-      const closes: (number | null)[] = result?.indicators?.quote?.[0]?.close || [];
-      const timestamps: number[] = result?.timestamp || [];
-      let ext = reg;
-      let extTs = Number(meta?.regularMarketTime) || 0;
-      for (let i = closes.length - 1; i >= 0; i--) {
-        const c = closes[i];
-        if (c !== null && c !== undefined && Number.isFinite(c) && c > 0) {
-          ext = c;
-          extTs = timestamps[i] || extTs;
-          break;
-        }
-      }
-
-      const regStart = Number(meta?.currentTradingPeriod?.regular?.start) || 0;
-      const regEnd = Number(meta?.currentTradingPeriod?.regular?.end) || 0;
-      let session: "PRE" | "POST" | "REGULAR" = "REGULAR";
-      if (regEnd > 0 && extTs > regEnd) session = "POST";
-      else if (regStart > 0 && extTs < regStart) session = "PRE";
-
-      const extTime = extTs
-        ? new Date(extTs * 1000 + 8 * 3600_000).toISOString().replace("T", " ").slice(5, 16)
-        : null;
-
-      return {
-        ticker,
-        currency: String(meta?.currency || "USD"),
-        reg,
-        ext,
-        prevClose: Number(meta?.chartPreviousClose || meta?.previousClose) || 0,
-        dayHigh: Number(meta?.regularMarketDayHigh) || 0,
-        dayLow: Number(meta?.regularMarketDayLow) || 0,
-        session,
-        extTime,
-      };
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(t);
-    }
-  });
-
-  const rawByTicker: Record<string, RawYf> = {};
-  for (const r of rawList) {
-    if (r) rawByTicker[r.ticker] = r;
-  }
-
-  const hkdPerUsd = rawByTicker["HKD=X"]?.reg || 7.8;
-  const usdPerEur = rawByTicker["EURUSD=X"]?.reg || 1.09;
-  const usdPerGbp = rawByTicker["GBPUSD=X"]?.reg || 1.31;
-
-  const toUsd = (val: number, currency: string): number => {
-    if (currency === "USD") return val;
-    if (currency === "HKD") return val / hkdPerUsd;
-    if (currency === "EUR") return val * usdPerEur;
-    if (currency === "GBp") return (val / 100) * usdPerGbp;
-    if (currency === "GBP") return val * usdPerGbp;
-    return val;
-  };
-
-  const quotes: Record<string, RealStockQuoteUsd> = {};
-  for (const [cleanKey, meta] of Object.entries(RWA_YAHOO_TICKERS)) {
-    const q = rawByTicker[meta.ticker];
-    if (!q) continue;
-    const chgPct = q.prevClose > 0 ? Number((((q.ext - q.prevClose) / q.prevClose) * 100).toFixed(2)) : null;
-    quotes[cleanKey] = {
-      ticker: meta.ticker,
-      market: meta.market,
-      regUsd: toUsd(q.reg, q.currency),
-      extUsd: toUsd(q.ext, q.currency),
-      session: q.session,
-      extTime: q.extTime,
-      chgPct,
+    const [yfRes, perpMap] = await Promise.all([cache.yfLiveInflight, perpPromise]);
+    return {
+      quotes: mergeRwaQuotesWithPerp247(yfRes.quotes, perpMap),
+      macroFutures: yfRes.macroFutures,
     };
   }
 
-  const macroFutures: MacroAssetPulse[] = MACRO_YF_SPECS.map((spec) => {
-    const q = rawByTicker[spec.ticker];
-    if (!q) {
+  const run = async () => {
+    const uniqueTickers = Array.from(
+      new Set([
+        ...Object.values(RWA_YAHOO_TICKERS).map((x) => x.ticker),
+        ...MACRO_YF_SPECS.map((x) => x.ticker),
+        "HKD=X",
+        "EURUSD=X",
+        "GBPUSD=X",
+      ])
+    );
+
+    interface RawYf {
+      ticker: string;
+      currency: string;
+      reg: number;
+      ext: number;
+      prevClose: number;
+      dayHigh: number;
+      dayLow: number;
+      session: StockQuoteSession;
+      isStale: boolean;
+      extTs: number;
+      extTime: string | null;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const rawList = await mapConcurrent(uniqueTickers, 12, async (ticker): Promise<RawYf | null> => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 7000);
+      try {
+        const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+          ticker
+        )}?interval=2m&range=1d&includePrePost=true`;
+        const res = await fetch(url, {
+          headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+          signal: ctrl.signal,
+          cache: "no-store",
+        });
+        if (!res.ok) return null;
+        const j = await res.json();
+        const result = j?.chart?.result?.[0];
+        const meta = result?.meta;
+        const reg = Number(meta?.regularMarketPrice);
+        if (!Number.isFinite(reg) || reg <= 0) return null;
+
+        const closes: (number | null)[] = result?.indicators?.quote?.[0]?.close || [];
+        const timestamps: number[] = result?.timestamp || [];
+        let ext = reg;
+        let extTs = Number(meta?.regularMarketTime) || 0;
+        for (let i = closes.length - 1; i >= 0; i--) {
+          const c = closes[i];
+          if (c !== null && c !== undefined && Number.isFinite(c) && c > 0) {
+            ext = c;
+            extTs = timestamps[i] || extTs;
+            break;
+          }
+        }
+
+        const preStart = Number(meta?.currentTradingPeriod?.pre?.start) || 0;
+        const regStart = Number(meta?.currentTradingPeriod?.regular?.start) || 0;
+        const regEnd = Number(meta?.currentTradingPeriod?.regular?.end) || 0;
+        const postStart = Number(meta?.currentTradingPeriod?.post?.start) || 0;
+
+        // 严格防过期误标：若 extTs 早于今日盘前起点（即昨日盘后旧价），或距今已停更超 20 分钟，判定为已休市
+        const isBeforeCurrentDay = preStart > 0 && extTs > 0 && extTs < preStart;
+        const isTooOld = extTs > 0 && nowSec - extTs > YAHOO_STALE_SEC;
+        const isStale = isBeforeCurrentDay || isTooOld;
+
+        let session: StockQuoteSession = "REGULAR";
+        if (isStale) {
+          session = "CLOSED";
+        } else if (postStart > 0 && extTs >= postStart && (regEnd <= 0 || extTs >= regEnd)) {
+          session = "POST";
+        } else if (regEnd > 0 && extTs > regEnd) {
+          session = "POST";
+        } else if (regStart > 0 && extTs < regStart) {
+          session = "PRE";
+        }
+
+        const extTime = extTs ? formatUtc8MmDdHhMm(extTs) : null;
+
+        return {
+          ticker,
+          currency: String(meta?.currency || "USD"),
+          reg,
+          ext,
+          prevClose: Number(meta?.chartPreviousClose || meta?.previousClose) || 0,
+          dayHigh: Number(meta?.regularMarketDayHigh) || 0,
+          dayLow: Number(meta?.regularMarketDayLow) || 0,
+          session,
+          isStale,
+          extTs,
+          extTime,
+        };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(t);
+      }
+    });
+
+    const rawByTicker: Record<string, RawYf> = {};
+    for (const r of rawList) {
+      if (r) rawByTicker[r.ticker] = r;
+    }
+
+    const hkdPerUsd = rawByTicker["HKD=X"]?.reg || 7.8;
+    const usdPerEur = rawByTicker["EURUSD=X"]?.reg || 1.09;
+    const usdPerGbp = rawByTicker["GBPUSD=X"]?.reg || 1.31;
+
+    const toUsd = (val: number, currency: string): number => {
+      if (currency === "USD") return val;
+      if (currency === "HKD") return val / hkdPerUsd;
+      if (currency === "EUR") return val * usdPerEur;
+      if (currency === "GBp") return (val / 100) * usdPerGbp;
+      if (currency === "GBP") return val * usdPerGbp;
+      return val;
+    };
+
+    const quotes: Record<string, RealStockQuoteUsd> = {};
+    for (const [cleanKey, meta] of Object.entries(RWA_YAHOO_TICKERS)) {
+      const q = rawByTicker[meta.ticker];
+      if (!q) continue;
+      const chgPct = q.prevClose > 0 ? Number((((q.ext - q.prevClose) / q.prevClose) * 100).toFixed(2)) : null;
+      quotes[cleanKey] = {
+        ticker: meta.ticker,
+        market: meta.market,
+        regUsd: toUsd(q.reg, q.currency),
+        extUsd: toUsd(q.ext, q.currency),
+        prevCloseUsd: q.prevClose > 0 ? toUsd(q.prevClose, q.currency) : 0,
+        session: q.session,
+        quoteSource: "yahoo",
+        isStale: q.isStale,
+        extTs: q.extTs,
+        extTime: q.extTime,
+        chgPct,
+      };
+    }
+
+    const macroFutures: MacroAssetPulse[] = MACRO_YF_SPECS.map((spec) => {
+      const q = rawByTicker[spec.ticker];
+      if (!q) {
+        return {
+          symbol: spec.symbol,
+          label: spec.label,
+          category: spec.category,
+          price: 0,
+          chgPct: null,
+          amp24hPct: null,
+          sinceLastNightChgPct: null,
+          sinceLastNightAmpPct: null,
+          adrPct: null,
+          extTime: null,
+        };
+      }
+      const chgPct = q.prevClose > 0 ? Number((((q.ext - q.prevClose) / q.prevClose) * 100).toFixed(2)) : null;
+      const ampPct = q.dayHigh > 0 && q.dayLow > 0 ? Number((((q.dayHigh - q.dayLow) / q.dayLow) * 100).toFixed(2)) : null;
       return {
         symbol: spec.symbol,
         label: spec.label,
         category: spec.category,
-        price: 0,
-        chgPct: null,
-        amp24hPct: null,
-        sinceLastNightChgPct: null,
-        sinceLastNightAmpPct: null,
+        price: q.ext,
+        chgPct,
+        amp24hPct: ampPct,
+        sinceLastNightChgPct: chgPct,
+        sinceLastNightAmpPct: ampPct,
         adrPct: null,
-        extTime: null,
+        extTime: q.extTime,
       };
-    }
-    const chgPct = q.prevClose > 0 ? Number((((q.ext - q.prevClose) / q.prevClose) * 100).toFixed(2)) : null;
-    const ampPct = q.dayHigh > 0 && q.dayLow > 0 ? Number((((q.dayHigh - q.dayLow) / q.dayLow) * 100).toFixed(2)) : null;
-    return {
-      symbol: spec.symbol,
-      label: spec.label,
-      category: spec.category,
-      price: q.ext,
-      chgPct,
-      amp24hPct: ampPct,
-      sinceLastNightChgPct: chgPct,
-      sinceLastNightAmpPct: ampPct,
-      adrPct: null,
-      extTime: q.extTime,
-    };
-  }).filter((m) => m.price > 0);
+    }).filter((m) => m.price > 0);
 
-  if (Object.keys(quotes).length > 0) {
-    cache.yfLive = { quotes, macroFutures };
-    cache.yfLiveFetchedAt = Date.now();
-  }
-  return cache.yfLive;
+    if (Object.keys(quotes).length > 0) {
+      cache.yfLive = { quotes, macroFutures };
+      cache.yfLiveFetchedAt = Date.now();
+    }
+    return cache.yfLive;
   };
 
   const task = run();
   cache.yfLiveInflight = task;
   try {
-    return await task;
+    const [yfRes, perpMap] = await Promise.all([task, perpPromise]);
+    return {
+      quotes: mergeRwaQuotesWithPerp247(yfRes.quotes, perpMap),
+      macroFutures: yfRes.macroFutures,
+    };
   } finally {
     if (cache.yfLiveInflight === task) cache.yfLiveInflight = null;
   }
@@ -974,14 +1218,16 @@ export interface LiveRwaStockQuote {
   /** 常规交易时段收盘/现价（USD，已乘包装乘数） */
   regPriceUsd: number;
   wrapMultiplier: number;
-  session: "PRE" | "POST" | "REGULAR";
+  session: StockQuoteSession;
+  quoteSource: StockQuoteSource;
+  isStale: boolean;
   extTime: string | null;
   change24hPct: number | null;
 }
 
 /**
  * 供首页仓位监控与 `/api/cex-quote` 复用的现实股价实时映射：
- *  - 共享 3 分钟 Yahoo Finance 实时报价缓存（含美股盘前/盘后、港股/欧股汇率折美元）
+ *  - 共享 2 分钟 Yahoo Finance 官方盘前/盘中/盘后实时报价 + 20 秒 Hyperliquid/OKX 24/7 永续夜盘自动接管
  *  - 共享 30 分钟 Multicall3 包装乘数缓存（自动换算 wXXXx 股息复利系数）
  *  - 同时输出 byAddr（精确到 X Layer 币股合约地址）与 byBase（按标准化 ticker 兜底）
  */
@@ -1006,6 +1252,8 @@ export async function getLiveRwaStockQuotes(): Promise<{
       regPriceUsd: q.regUsd,
       wrapMultiplier: 1,
       session: q.session,
+      quoteSource: q.quoteSource,
+      isStale: q.isStale,
       extTime: q.extTime,
       change24hPct: q.chgPct,
     };
@@ -1033,6 +1281,8 @@ export async function getLiveRwaStockQuotes(): Promise<{
         regPriceUsd: q.regUsd * mult,
         wrapMultiplier: mult,
         session: q.session,
+        quoteSource: q.quoteSource,
+        isStale: q.isStale,
         extTime: q.extTime,
         change24hPct: q.chgPct,
       };
@@ -1853,7 +2103,9 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       yfTicker: string | null;
       cryptoKey: string | null;
       market: "US" | "HK" | "EU" | "ETF" | "CRYPTO" | null;
-      session: "PRE" | "POST" | "REGULAR" | "24/7";
+      session: StockQuoteSession | "24/7";
+      quoteSource: StockQuoteSource | "crypto";
+      isStale: boolean;
       extTime: string | null;
       chgPct: number | null;
     } | null => {
@@ -1866,6 +2118,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           cryptoKey: null,
           market: null,
           session: "24/7",
+          quoteSource: "crypto",
+          isStale: false,
           extTime: null,
           chgPct: 0,
         };
@@ -1879,6 +2133,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           cryptoKey: "BTC",
           market: "CRYPTO",
           session: "24/7",
+          quoteSource: "crypto",
+          isStale: false,
           extTime: null,
           chgPct: crypto1h.BTC?.chg24hPct ?? null,
         };
@@ -1892,6 +2148,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           cryptoKey: "ETH",
           market: "CRYPTO",
           session: "24/7",
+          quoteSource: "crypto",
+          isStale: false,
           extTime: null,
           chgPct: crypto1h.ETH?.chg24hPct ?? null,
         };
@@ -1905,6 +2163,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           cryptoKey: "SOL",
           market: "CRYPTO",
           session: "24/7",
+          quoteSource: "crypto",
+          isStale: false,
           extTime: null,
           chgPct: crypto1h.SOL?.chg24hPct ?? null,
         };
@@ -1918,6 +2178,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           cryptoKey: "OKB",
           market: "CRYPTO",
           session: "24/7",
+          quoteSource: "crypto",
+          isStale: false,
           extTime: null,
           chgPct: crypto1h.OKB?.chg24hPct ?? null,
         };
@@ -1932,6 +2194,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
           cryptoKey: "PAXG",
           market: "CRYPTO",
           session: "24/7",
+          quoteSource: "crypto",
+          isStale: false,
           extTime: null,
           chgPct: crypto1h.PAXG?.chg24hPct ?? null,
         };
@@ -1946,6 +2210,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
         cryptoKey: null,
         market: q.market,
         session: q.session,
+        quoteSource: q.quoteSource,
+        isStale: q.isStale,
         extTime: q.extTime,
         chgPct: q.chgPct,
       };
@@ -2017,7 +2283,9 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
       let realMarket: "US" | "HK" | "EU" | "ETF" | "CRYPTO" | null = null;
       let realRegularPrice: number | null = null;
       let realExtPrice: number | null = null;
-      let realExtSession: "PRE" | "POST" | "REGULAR" | "24/7" | null = null;
+      let realExtSession: StockQuoteSession | "24/7" | null = null;
+      let realQuoteSource: StockQuoteSource | "crypto" | null = null;
+      let realQuoteStale = false;
       let realExtTime: string | null = null;
       let spreadVsRegularPct: number | null = null;
       let spreadVsExtPct: number | null = null;
@@ -2031,6 +2299,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
         realRegularPrice = bq.regUsd / qq.regUsd;
         realExtPrice = bq.extUsd / qq.extUsd;
         realExtSession = bq.session !== "24/7" ? bq.session : qq.session;
+        realQuoteSource = bq.quoteSource !== "crypto" ? bq.quoteSource : qq.quoteSource;
+        realQuoteStale = !!(bq.isStale || qq.isStale);
         realExtTime = bq.extTime || qq.extTime;
         spreadVsRegularPct = Number(
           (((unwrappedDexPrice - realRegularPrice) / realRegularPrice) * 100).toFixed(2)
@@ -2381,6 +2651,8 @@ export async function fetchOkxXLayerPoolsSnapshot(opts?: {
         realRegularPrice,
         realExtPrice,
         realExtSession,
+        realQuoteSource,
+        realQuoteStale,
         realExtTime,
         spreadVsRegularPct,
         spreadVsExtPct,

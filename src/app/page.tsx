@@ -2866,8 +2866,9 @@ function PositionCard({
   const cexDiffView = liveCex
     ? toDisplayPriceDiff(liveCex.dexRate, liveCex.cexRate, flip)
     : null;
+  const isStockStale = !!(liveCex?.priceSource === "stock" && liveCex.stockMeta?.isStale);
   const displayCexRate = cexDiffView ? cexDiffView.displayCexRate : 0;
-  const impliedDisplayPrice = liveCex
+  const impliedDisplayPrice = liveCex && !isStockStale
     ? tickToDisplayPrice(liveCex.impliedTick, dec0, dec1, flip)
     : "";
   const displayToken0Cex = liveCex
@@ -2879,9 +2880,10 @@ function PositionCard({
 
   const displayMarginLower = toDisplayMarginPct(marginLower, flip);
   const displayMarginUpper = 100 - displayMarginLower;
-  const displayImpliedMarginLower = liveCex
-    ? toDisplayMarginPct(liveCex.impliedMarginLowerPct, flip)
-    : null;
+  const displayImpliedMarginLower =
+    liveCex && !isStockStale
+      ? toDisplayMarginPct(liveCex.impliedMarginLowerPct, flip)
+      : null;
 
   const onChainClampedPct = Math.min(Math.max(displayMarginLower, 0), 100);
   const impliedClampedPct =
@@ -3010,28 +3012,44 @@ function PositionCard({
             label={
               liveCex.priceSource === "stock" && liveCex.stockMeta
                 ? `现实股价 (${liveCex.stockMeta.pairTickerLabel || liveCex.stockMeta.ticker} · ${
-                    liveCex.stockMeta.market === "HK"
-                      ? "港股"
-                      : liveCex.stockMeta.market === "EU"
-                        ? "欧股"
-                        : liveCex.stockMeta.market === "ETF"
-                          ? "ETF"
-                          : "美股"
-                  }${
-                    liveCex.stockMeta.session === "PRE"
-                      ? "盘前"
-                      : liveCex.stockMeta.session === "POST"
-                        ? "盘后"
-                        : ""
+                    liveCex.stockMeta.session === "OVERNIGHT"
+                      ? liveCex.stockMeta.quoteSource === "hyperliquid"
+                        ? "夜盘·HL永续"
+                        : "夜盘·OKX永续"
+                      : liveCex.stockMeta.session === "CLOSED" || isStockStale
+                        ? "已休市·旧价"
+                        : `${
+                            liveCex.stockMeta.market === "HK"
+                              ? "港股"
+                              : liveCex.stockMeta.market === "EU"
+                                ? "欧股"
+                                : liveCex.stockMeta.market === "ETF"
+                                  ? "ETF"
+                                  : "美股"
+                          }${
+                            liveCex.stockMeta.session === "PRE"
+                              ? "盘前"
+                              : liveCex.stockMeta.session === "POST"
+                                ? "盘后"
+                                : ""
+                          }`
                   })`
                 : `CEX 实时汇率 (${displayToken0Cex}÷${displayToken1Cex})`
             }
           >
             <span
-              className="font-mono text-cyan-200"
+              className={`font-mono ${isStockStale ? "text-amber-200/80" : "text-cyan-200"}`}
               title={
                 liveCex.priceSource === "stock" && liveCex.stockMeta
-                  ? `Yahoo Finance 实时报价 (${liveCex.stockMeta.ticker}${
+                  ? `${
+                      liveCex.stockMeta.quoteSource === "hyperliquid"
+                        ? "Hyperliquid xyz 24/7 股票永续 (USDC本位)"
+                        : liveCex.stockMeta.quoteSource === "okx_perp"
+                          ? "OKX CEX 24/7 股票永续 (USDT折USD)"
+                          : isStockStale
+                            ? "Yahoo Finance 休市停盘旧价（已超20分钟无新成交）"
+                            : "Yahoo Finance 官方实时报价"
+                    } (${liveCex.stockMeta.ticker}${
                       liveCex.stockMeta.extTime ? ` · ${liveCex.stockMeta.extTime} UTC+8` : ""
                     })${
                       Math.abs(liveCex.stockMeta.wrapMultiplier - 1) > 0.0002
@@ -3063,26 +3081,30 @@ function PositionCard({
           </Row>
         )}
         {liveCex && cexDiffView && (
-          <Row label={liveCex.priceSource === "stock" ? "现股价差" : "CEX 实时价差"}>
+          <Row label={liveCex.priceSource === "stock" ? (isStockStale ? "较停盘差" : "现股价差") : "CEX 实时价差"}>
             <span
               className={`font-mono ${
-                !liveCex.withinFeeDeadzone
-                  ? "text-amber-300 font-semibold"
-                  : "text-emerald-300"
+                isStockStale
+                  ? "text-ink-muted"
+                  : !liveCex.withinFeeDeadzone
+                    ? "text-amber-300 font-semibold"
+                    : "text-emerald-300"
               }`}
             >
               差 {pctSigned(cexDiffView.displayDiff)}
             </span>
             <span className="ml-1.5 font-mono text-xs text-ink-soft">
-              ({cexDiffView.dexHigherThanCex
-                ? liveCex.priceSource === "stock"
-                  ? "DEX 高于现股"
-                  : "DEX 高于币安"
-                : liveCex.priceSource === "stock"
-                  ? "DEX 低于现股"
-                  : "DEX 低于币安"}{" "}
-              · 死角±
-              {(liveCex.feeRate * 100).toFixed(2)}%)
+              ({isStockStale
+                ? "外部已休市 · 停盘旧价仅供参考"
+                : `${
+                    cexDiffView.dexHigherThanCex
+                      ? liveCex.priceSource === "stock"
+                        ? "DEX 高于现股"
+                        : "DEX 高于币安"
+                      : liveCex.priceSource === "stock"
+                        ? "DEX 低于现股"
+                        : "DEX 低于币安"
+                  } · 死角±${(liveCex.feeRate * 100).toFixed(2)}%`})
             </span>
           </Row>
         )}
@@ -3169,12 +3191,18 @@ function PositionCard({
           {!closed && liveCex && cexDiffView && (
             <div
               className={`rounded border px-2 py-1 text-[11px] font-mono flex flex-wrap items-center justify-between gap-1 ${
-                liveCex.withinFeeDeadzone
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
-                  : "border-amber-500/45 bg-amber-500/15 text-amber-200"
+                isStockStale
+                  ? "border-slate-500/35 bg-slate-500/10 text-slate-300"
+                  : liveCex.withinFeeDeadzone
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                    : "border-amber-500/45 bg-amber-500/15 text-amber-200"
               }`}
             >
-              {liveCex.withinFeeDeadzone ? (
+              {isStockStale ? (
+                <span>
+                  🌙 外部股市已休市（停盘旧价 {liveCex.stockMeta?.extTime ?? ""}），暂不作实时套利基准
+                </span>
+              ) : liveCex.withinFeeDeadzone ? (
                 <span>
                   🛡️ 手续费死角：价差 {(cexDiffView.displayAbsDiff * 100).toFixed(2)}% &le;{" "}
                   {(liveCex.feeRate * 100).toFixed(2)}% 池费（套利不触发）

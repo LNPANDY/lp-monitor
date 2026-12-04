@@ -30,7 +30,9 @@ export interface LiveRwaStockQuote {
   unwrappedPriceUsd: number;
   regPriceUsd: number;
   wrapMultiplier: number;
-  session: "PRE" | "POST" | "REGULAR";
+  session: "PRE" | "POST" | "REGULAR" | "OVERNIGHT" | "CLOSED";
+  quoteSource?: "yahoo" | "hyperliquid" | "okx_perp";
+  isStale?: boolean;
   extTime: string | null;
   change24hPct: number | null;
 }
@@ -40,13 +42,15 @@ export interface LivePairCexAnalysis {
   token1CexSymbol: string;
   token0PriceUsd: number;
   token1PriceUsd: number;
-  /** 报价来源：cex（币安现货）或 stock（现实股市美股/港股/欧股折美元） */
+  /** 报价来源：cex（币安现货）或 stock（现实股市美股/港股/欧股折美元 + 24/7 永续夜盘接管） */
   priceSource?: "cex" | "stock";
-  /** 若交易对包含币股 RWA，附带现实股价元数据（代码、市场、盘前/盘中/盘后、涨跌幅、包装乘数） */
+  /** 若交易对包含币股 RWA，附带现实股价元数据（代码、市场、时段、数据源、是否休市旧价、涨跌幅、包装乘数） */
   stockMeta?: {
     ticker: string;
     market: "US" | "HK" | "EU" | "ETF";
-    session: "PRE" | "POST" | "REGULAR";
+    session: "PRE" | "POST" | "REGULAR" | "OVERNIGHT" | "CLOSED";
+    quoteSource?: "yahoo" | "hyperliquid" | "okx_perp";
+    isStale?: boolean;
     extTime: string | null;
     regPriceUsd: number;
     unwrappedPriceUsd: number;
@@ -486,7 +490,12 @@ export function useBinanceRealtime() {
               stockMeta: {
                 ticker: primaryRwa.ticker,
                 market: primaryRwa.market,
-                session: primaryRwa.session,
+                session:
+                  rwa0?.isStale || rwa1?.isStale
+                    ? "CLOSED"
+                    : primaryRwa.session,
+                quoteSource: primaryRwa.quoteSource,
+                isStale: !!(rwa0?.isStale || rwa1?.isStale),
                 extTime: primaryRwa.extTime,
                 regPriceUsd: primaryRwa.regPriceUsd,
                 unwrappedPriceUsd: primaryRwa.unwrappedPriceUsd,
