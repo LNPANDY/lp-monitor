@@ -1047,3 +1047,120 @@ export function getOkxPoolRewardHistory(
     recentEvents,
   };
 }
+
+export interface OkxPoolBaselineSnapshot {
+  found: boolean;
+  totalUsd: number;
+  claimedUsd: number;
+  unclaimedUsd: number;
+  sampledAtMs: number | null;
+  last24hDeltaUsd: number | null;
+}
+
+/**
+ * 查询某钱包在指定 OKX 池子（investmentId）于建仓时刻（entryMs）时的历史累计奖励基线：
+ *  - 防止同池旧仓位已领/已累计的奖励被重复计入新开仓位，导致新仓总收益与「含OKX $/天」虚高；
+ *  - 同时返回最近 24h 真实新增奖励，供页面 tooltip 对照核验。
+ */
+export function getOkxPoolRewardBaselineAt(
+  walletAddress: string,
+  investmentId: number,
+  entryMs: number
+): OkxPoolBaselineSnapshot {
+  const walletLower = (walletAddress || "").trim().toLowerCase();
+  const invId = Number(investmentId) || 0;
+  if (!/^0x[0-9a-f]{40}$/.test(walletLower) || invId <= 0) {
+    return {
+      found: false,
+      totalUsd: 0,
+      claimedUsd: 0,
+      unclaimedUsd: 0,
+      sampledAtMs: null,
+      last24hDeltaUsd: null,
+    };
+  }
+  try {
+    const db = getDb();
+    const now = Date.now();
+    const sum24 = db
+      .prepare(
+        `SELECT SUM(delta_usd) AS s, COUNT(*) AS c
+         FROM okx_reward_snapshots
+         WHERE wallet = ? AND investment_id = ? AND sampled_at >= ?`
+      )
+      .get(walletLower, invId, now - 24 * 3600_000) as { s: number | null; c: number } | undefined;
+    const last24hDeltaUsd = sum24 && sum24.c > 0 ? Number((sum24.s || 0).toFixed(4)) : null;
+
+    if (!Number.isFinite(entryMs) || entryMs <= 0) {
+      return {
+        found: false,
+        totalUsd: 0,
+        claimedUsd: 0,
+        unclaimedUsd: 0,
+        sampledAtMs: null,
+        last24hDeltaUsd,
+      };
+    }
+
+    // 1. 优先取开仓时刻之前（sampled_at <= entryMs）最近的一条快照作为建仓前基线
+    let snap = db
+      .prepare(
+        `SELECT unclaimed_usd, claimed_usd, total_usd, sampled_at
+         FROM okx_reward_snapshots
+         WHERE wallet = ? AND investment_id = ? AND sampled_at <= ?
+         ORDER BY sampled_at DESC, id DESC
+         LIMIT 1`
+      )
+      .get(walletLower, invId, entryMs) as
+      | { unclaimed_usd: number; claimed_usd: number; total_usd: number; sampled_at: number }
+      | undefined;
+
+    // 2. 若开仓前无快照，检查开仓后 15 分钟内（OKX 首小时尚未结算）的首条零增量快照
+    if (!snap) {
+      const after = db
+        .prepare(
+          `SELECT unclaimed_usd, claimed_usd, total_usd, delta_usd, sampled_at
+           FROM okx_reward_snapshots
+           WHERE wallet = ? AND investment_id = ? AND sampled_at > ? AND sampled_at <= ?
+           ORDER BY sampled_at ASC, id ASC
+           LIMIT 1`
+        )
+        .get(walletLower, invId, entryMs, entryMs + 15 * 60_000) as
+        | { unclaimed_usd: number; claimed_usd: number; total_usd: number; delta_usd: number; sampled_at: number }
+        | undefined;
+      if (after && (Number(after.delta_usd) || 0) <= 0.0005) {
+        snap = after;
+      }
+    }
+
+    if (!snap) {
+      return {
+        found: false,
+        totalUsd: 0,
+        claimedUsd: 0,
+        unclaimedUsd: 0,
+        sampledAtMs: null,
+        last24hDeltaUsd,
+      };
+    }
+
+    return {
+      found: true,
+      totalUsd: Math.max(0, Number(snap.total_usd) || 0),
+      claimedUsd: Math.max(0, Number(snap.claimed_usd) || 0),
+      unclaimedUsd: Math.max(0, Number(snap.unclaimed_usd) || 0),
+      sampledAtMs: Number(snap.sampled_at) || null,
+      last24hDeltaUsd,
+    };
+  } catch {
+    return {
+      found: false,
+      totalUsd: 0,
+      claimedUsd: 0,
+      unclaimedUsd: 0,
+      sampledAtMs: null,
+      last24hDeltaUsd: null,
+    };
+  }
+}
+

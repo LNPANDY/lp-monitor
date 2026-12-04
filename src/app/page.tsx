@@ -3707,12 +3707,15 @@ function PositionCard({
                       {feeMetrics.okxBonusSource === "okx_v6_pool" && (
                         <span
                           className="text-[9.5px] text-ink-muted"
-                          title={`单池 ${feeMetrics.okxPoolName || ""} (id:${feeMetrics.okxInvestmentId}) · 待领 $${(feeMetrics.okxBonusUnclaimedUsd ?? 0).toFixed(2)} · 已领 $${(feeMetrics.okxBonusClaimedUsd ?? 0).toFixed(2)}${(feeMetrics.okxPoolPositionCount ?? 1) > 1 ? ` · 同池 ${feeMetrics.okxPoolPositionCount} 仓按流动性占比拆分（池总 $${(feeMetrics.okxPoolTotalUsd ?? 0).toFixed(2)}）` : ""}`}
+                          title={`单池 ${feeMetrics.okxPoolName || ""} (id:${feeMetrics.okxInvestmentId}) · 本仓待领 $${(feeMetrics.okxBonusUnclaimedUsd ?? 0).toFixed(2)} · 本仓已领 $${(feeMetrics.okxBonusClaimedUsd ?? 0).toFixed(2)}${(feeMetrics.okxBonusBaselineUsd ?? 0) > 0.005 ? ` · 已剔除建仓前同池历史 $${(feeMetrics.okxBonusBaselineUsd ?? 0).toFixed(2)}（单池累计 $${(feeMetrics.okxPoolTotalUsd ?? 0).toFixed(2)}）` : ""}${(feeMetrics.okxPoolPositionCount ?? 1) > 1 ? ` · 同池 ${feeMetrics.okxPoolPositionCount} 仓按流动性占比拆分（池总 $${(feeMetrics.okxPoolTotalUsd ?? 0).toFixed(2)}）` : ""}`}
                         >
-                          {(feeMetrics.okxBonusClaimedUsd ?? 0) > 0
+                          {(feeMetrics.okxBonusClaimedUsd ?? 0) > 0.005
                             ? `已领 ${fmtUsd(feeMetrics.okxBonusClaimedUsd ?? 0)} · `
                             : ""}
                           待领 {fmtUsd(feeMetrics.okxBonusUnclaimedUsd ?? 0)}
+                          {(feeMetrics.okxBonusBaselineUsd ?? 0) > 0.005
+                            ? ` (扣历史 ${fmtUsd(feeMetrics.okxBonusBaselineUsd ?? 0)})`
+                            : ""}
                           {(feeMetrics.okxPoolPositionCount ?? 1) > 1
                             ? ` · 池总 ${fmtUsd(feeMetrics.okxPoolTotalUsd ?? 0)}/${feeMetrics.okxPoolPositionCount}仓`
                             : ""}
@@ -3908,7 +3911,10 @@ function PositionCard({
                     <span>
                       实测费速 {realizedFeeDailyUsd !== null ? `$${realizedFeeDailyUsd.toFixed(2)}/天` : "—"}
                       {okxBonusUsd > 0 && realizedTotalDailyUsd !== null && (
-                        <span className="text-amber-300">
+                        <span
+                          className="text-amber-300"
+                          title={`按本仓已跑 ${elapsedLabel} 折算：链上手续费 $${(realizedFeeDailyUsd ?? 0).toFixed(2)}/天 + 本仓 OKX $${((okxBonusUsd / Math.max(elapsedH, 0.25)) * 24).toFixed(2)}/天${feeMetrics.okxBonus24hUsd !== null && feeMetrics.okxBonus24hUsd !== undefined ? `（近24h实测 OKX +$${feeMetrics.okxBonus24hUsd.toFixed(2)}/天）` : ""}`}
+                        >
                           {" "}
                           · 含OKX ${realizedTotalDailyUsd.toFixed(2)}/天
                         </span>

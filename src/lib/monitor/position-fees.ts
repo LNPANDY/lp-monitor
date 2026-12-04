@@ -33,6 +33,7 @@ import {
 } from "./position-pnl";
 import {
   fetchOkxV6XLayerPoolRewards,
+  getOkxPoolRewardBaselineAt,
   getOkxWeb3Credentials,
   type OkxPoolRewardItem,
   type OkxWalletPoolsRewardsResult,
@@ -107,10 +108,14 @@ export interface PositionFeeMetrics {
   elapsedHours: number;
   /** 真实开仓成本与累计已领手续费台账（链上自动追溯 / 快照 / 手动校准） */
   costBasis: PositionCostBasis | null;
-  /** X Layer OKX Boost 活动奖励（归属本仓的实时累计值 = 已领 + 待领，USD） */
+  /** X Layer OKX Boost 活动奖励（归属本仓开仓以来的真实新增值，已扣除建仓前同池历史基线，USD） */
   okxBonusUsd?: number;
   okxBonusUnclaimedUsd?: number;
   okxBonusClaimedUsd?: number;
+  /** 建仓前同池历史累计基线（已从 okxBonusUsd 中剔除，防旧仓奖励污染新仓收益与日速） */
+  okxBonusBaselineUsd?: number;
+  /** 最近 24 小时同池实测新增 OKX 奖励（按流动性占比折算，USD） */
+  okxBonus24hUsd?: number | null;
   okxInvestmentId?: number;
   okxPoolName?: string;
   okxPoolPositionCount?: number;
@@ -741,7 +746,7 @@ export async function fetchAllActivePositionFees(opts?: {
 
     const grouped = new Map<
       string,
-      { pool: OkxPoolRewardItem; members: { posId: number; liq: bigint }[] }
+      { walletLower: string; pool: OkxPoolRewardItem; members: { posId: number; liq: bigint }[] }
     >();
 
     for (const r of rows) {
@@ -759,7 +764,7 @@ export async function fetchAllActivePositionFees(opts?: {
         const gKey = `${walletLower}:${matched.investmentId}`;
         let entry = grouped.get(gKey);
         if (!entry) {
-          entry = { pool: matched, members: [] };
+          entry = { walletLower, pool: matched, members: [] };
           grouped.set(gKey, entry);
         }
         let liq = 0n;
@@ -781,7 +786,7 @@ export async function fetchAllActivePositionFees(opts?: {
       }
     }
 
-    for (const { pool, members } of grouped.values()) {
+    for (const { walletLower, pool, members } of grouped.values()) {
       const totalLiq = members.reduce((acc, x) => acc + x.liq, 0n);
       const count = members.length;
       for (const member of members) {
@@ -789,15 +794,40 @@ export async function fetchAllActivePositionFees(opts?: {
         if (!m) continue;
         const share =
           totalLiq > 0n ? Number(member.liq) / Number(totalLiq) : 1 / Math.max(count, 1);
+
+        // 计算本仓建仓时刻的同池历史累计基线，防止同池旧仓位已领/已累计的奖励重复计入本仓总收益和「含OKX $/天」
+        const entryMs =
+          m.costBasis && m.costBasis.entryTimestamp > 0
+            ? m.costBasis.entryTimestamp
+            : m.feeSinceMs;
+        const snapBase = getOkxPoolRewardBaselineAt(walletLower, pool.investmentId, entryMs);
+        const manualBaseline =
+          m.costBasis && Number.isFinite(m.costBasis.okxBonusBaselineUsd) && m.costBasis.okxBonusBaselineUsd >= 0
+            ? m.costBasis.okxBonusBaselineUsd
+            : null;
+        const baselineTotalUsd =
+          manualBaseline !== null
+            ? manualBaseline
+            : snapBase.found
+              ? snapBase.totalUsd
+              : 0;
+
+        // 归属本仓自开仓以来的真实新增 OKX 奖励（自动兼容「开仓前已领」与「开仓后补领旧仓奖励」两种场景）
+        const sinceOpenTotalUsd = Math.max(0, pool.totalUsd - baselineTotalUsd);
+        const sinceOpenUnclaimedUsd = Math.min(pool.unclaimedUsd, sinceOpenTotalUsd);
+        const sinceOpenClaimedUsd = Math.max(0, sinceOpenTotalUsd - sinceOpenUnclaimedUsd);
+
         m.okxApiConfigured = true;
         m.okxBonusSource = "okx_v6_pool";
         m.okxInvestmentId = pool.investmentId;
         m.okxPoolName = pool.investmentName;
         m.okxPoolPositionCount = count;
         m.okxPoolTotalUsd = pool.totalUsd;
-        m.okxBonusUnclaimedUsd = pool.unclaimedUsd * share;
-        m.okxBonusClaimedUsd = pool.claimedUsd * share;
-        m.okxBonusUsd = pool.totalUsd * share;
+        m.okxBonusBaselineUsd = baselineTotalUsd * share;
+        m.okxBonus24hUsd = snapBase.last24hDeltaUsd !== null ? snapBase.last24hDeltaUsd * share : null;
+        m.okxBonusUnclaimedUsd = sinceOpenUnclaimedUsd * share;
+        m.okxBonusClaimedUsd = sinceOpenClaimedUsd * share;
+        m.okxBonusUsd = sinceOpenTotalUsd * share;
       }
     }
   }
