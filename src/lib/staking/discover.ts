@@ -150,6 +150,78 @@ export async function findDirectPositions(
       continue;
     }
     if (balance === 0n) continue;
+
+    // Uniswap V4 PositionManager 不实现 ERC721Enumerable（无 tokenOfOwnerByIndex），
+    // 通过 nextTokenId() 从尾部倒序 Multicall 扫描 ownerOf，找满 balance 个即提前退出（新开仓位通常在首批 500 个内秒出）。
+    if (dex.type === "v4") {
+      try {
+        const nextId = (await client.readContract({
+          address: dex.npm as Address,
+          abi: [
+            {
+              name: "nextTokenId",
+              type: "function",
+              stateMutability: "view",
+              inputs: [],
+              outputs: [{ type: "uint256" }],
+            },
+          ] as const,
+          functionName: "nextTokenId",
+        })) as bigint;
+        const totalIds = Number(nextId) - 1;
+        if (totalIds > 0) {
+          const walletLower = wallet.toLowerCase();
+          const want = Number(balance > BigInt(maxTail) ? BigInt(maxTail) : balance);
+          const minId = Math.max(1, totalIds - 4000);
+          let found = 0;
+          const ownerOfAbi = [
+            {
+              name: "ownerOf",
+              type: "function",
+              stateMutability: "view",
+              inputs: [{ name: "tokenId", type: "uint256" }],
+              outputs: [{ type: "address" }],
+            },
+          ] as const;
+
+          for (let hi = totalIds; hi >= minId && found < want; hi -= 500) {
+            const lo = Math.max(minId, hi - 499);
+            const batchIds: bigint[] = [];
+            for (let id = hi; id >= lo; id--) batchIds.push(BigInt(id));
+            const res = await client.multicall({
+              multicallAddress: "0xcA11bde05977b3631167028862bE2a173976CA11",
+              contracts: batchIds.map((id) => ({
+                address: dex.npm as Address,
+                abi: ownerOfAbi,
+                functionName: "ownerOf" as const,
+                args: [id] as const,
+              })),
+              allowFailure: true,
+            });
+            for (let idx = 0; idx < res.length; idx++) {
+              const r = res[idx];
+              if (
+                r.status === "success" &&
+                typeof r.result === "string" &&
+                r.result.toLowerCase() === walletLower
+              ) {
+                out.push({
+                  tokenId: batchIds[idx].toString(),
+                  dexId: dex.id,
+                  source: "direct",
+                });
+                found++;
+                if (found >= want) break;
+              }
+            }
+          }
+        }
+      } catch {
+        // V4 枚举失败不中断其它 DEX
+      }
+      continue;
+    }
+
     const startIdx =
       balance > BigInt(maxTail) ? balance - BigInt(maxTail) : 0n;
     const indices: bigint[] = [];
