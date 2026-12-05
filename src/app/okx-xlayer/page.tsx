@@ -1950,6 +1950,18 @@ export default function OkxXLayerPage() {
 
                       {/* 4. 1-Tick / 5-Tick / 10-Tick 三档真实 APR 表 */}
                       <div className="overflow-x-auto rounded-lg border border-white/10 bg-slate-900/70">
+                        {audit.okxEligibility?.source === "okx_v6_verified" &&
+                          audit.okxEligibility.ineligibleActiveSharePct >= 5 && (
+                            <div className="flex flex-wrap items-center justify-between gap-1 border-b border-emerald-500/25 bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-200">
+                              <span className="font-semibold">
+                                🎯 已剔除 {audit.okxEligibility.ineligibleActiveSharePct.toFixed(1)}% 无补贴LP（OKX 补贴实际放大{" "}
+                                {audit.okxEligibility.bonusBoostMultiplier.toFixed(2)}x）
+                              </span>
+                              <span className="font-mono text-[9.5px] text-emerald-300/80">
+                                核验 Top {audit.okxEligibility.checkedWallets} 鲸（{audit.okxEligibility.ineligibleWallets} 户无补贴 · 覆盖 {audit.okxEligibility.scannedCoveragePct.toFixed(0)}%）
+                              </span>
+                            </div>
+                          )}
                         <div className="flex items-center justify-between border-b border-white/10 px-2 py-1 text-[10px]">
                           <span className="font-semibold text-slate-200">
                             三档宽度实算 APR（按本金 {fmtUsd(audit.capitalUsd, 0)}）

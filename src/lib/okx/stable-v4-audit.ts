@@ -11,8 +11,17 @@
 
 import { createPublicClient, fallback, http, parseAbi } from "viem";
 import { XLAYER_CHAIN_ID, XLAYER_RPCS, XLAYER_V4_STATE_VIEW } from "./xlayer-catalog";
+import {
+  fetchOkxV6XLayerPoolRewards,
+  getOkxWeb3Credentials,
+} from "./xliquidity-rewards";
 
 const MULTICALL3_ADDR = "0xcA11bde05977b3631167028862bE2a173976CA11" as const;
+const XLAYER_V4_PM_ADDR = "0xcf1eafc6928dc385a342e7c6491d371d2871458b" as const;
+const USDG_ADDR = "0x4ae46a509f6b1d9056937ba4500cb143933d2dc8";
+const USDT0_ADDR = "0x779ded0c9e1022225f8e0630b35a9b54be713736";
+const OKX_USDG_USDT_INV_ID = 2500920355;
+const ELIGIBILITY_CACHE_TTL_MS = 30 * 60_000;
 const Q96_NUM = 2 ** 96;
 const Q128 = 1n << 128n;
 const MASK256 = (1n << 256n) - 1n;
@@ -27,6 +36,13 @@ const V4_STATE_VIEW_ABI = parseAbi([
   "function getLiquidity(bytes32 poolId) view returns (uint128 liquidity)",
   "function getFeeGrowthGlobals(bytes32 poolId) view returns (uint256 feeGrowthGlobal0, uint256 feeGrowthGlobal1)",
   "function getTickLiquidity(bytes32 poolId, int24 tick) view returns (uint128 liquidityGross, int128 liquidityNet)",
+]);
+
+const V4_PM_ABI = parseAbi([
+  "function nextTokenId() view returns (uint256)",
+  "function getPositionLiquidity(uint256 tokenId) view returns (uint128)",
+  "function getPoolAndPositionInfo(uint256 tokenId) view returns ((address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks) poolKey, uint256 info)",
+  "function ownerOf(uint256 tokenId) view returns (address)",
 ]);
 
 const xlayerClient = createPublicClient({
@@ -118,6 +134,17 @@ export interface V4StableRiskFlag {
   text: string;
 }
 
+export interface V4OkxEligibilityAudit {
+  source: "okx_v6_verified" | "unconfigured";
+  scannedCoveragePct: number;
+  ineligibleActiveSharePct: number;
+  eligibleActiveSharePct: number;
+  bonusBoostMultiplier: number;
+  checkedWallets: number;
+  ineligibleWallets: number;
+  updatedAt: string;
+}
+
 export interface V4StablePoolAudit {
   poolId: `0x${string}`;
   token0Symbol: string;
@@ -148,6 +175,7 @@ export interface V4StablePoolAudit {
     w10: V4WidthAprRow;
   };
   normalCrowdedBonusAprPct: number;
+  okxEligibility?: V4OkxEligibilityAudit;
   peg: StablePegAttribution;
   reversionDragBps: number;
   breakevenDays10Tick: number | null;
@@ -653,6 +681,206 @@ async function getCachedSnapshot(poolId: `0x${string}`): Promise<RawV4StableSnap
 }
 
 // ---------------------------------------------------------------------------
+// 2.5 OKX-Eligible Active Liquidity Audit (Top-8 Whale V4 Scan + OKX V6 Check, 30m TTL)
+// ---------------------------------------------------------------------------
+
+interface EligibilityCacheBox {
+  data: V4OkxEligibilityAudit | null;
+  fetchedAt: number;
+  inflight: Promise<V4OkxEligibilityAudit> | null;
+}
+
+function getEligibilityCache(): EligibilityCacheBox {
+  const g = globalThis as Record<string, unknown>;
+  const key = "__lpMonitorV4OkxEligibilityV1__";
+  if (!g[key]) {
+    g[key] = { data: null, fetchedAt: 0, inflight: null } as EligibilityCacheBox;
+  }
+  return g[key] as EligibilityCacheBox;
+}
+
+function decodeV4PositionTicks(info: bigint): { tickLower: number; tickUpper: number } {
+  const rawLower = Number((info >> 8n) & 0xffffffn);
+  const rawUpper = Number((info >> 32n) & 0xffffffn);
+  const tickLower = rawLower >= 0x800000 ? rawLower - 0x1000000 : rawLower;
+  const tickUpper = rawUpper >= 0x800000 ? rawUpper - 0x1000000 : rawUpper;
+  return { tickLower, tickUpper };
+}
+
+async function fetchV4OkxEligibilityAudit(
+  curTick: number,
+  curLiq: bigint
+): Promise<V4OkxEligibilityAudit> {
+  const unconfigured: V4OkxEligibilityAudit = {
+    source: "unconfigured",
+    scannedCoveragePct: 0,
+    ineligibleActiveSharePct: 0,
+    eligibleActiveSharePct: 100,
+    bonusBoostMultiplier: 1,
+    checkedWallets: 0,
+    ineligibleWallets: 0,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const creds = getOkxWeb3Credentials();
+  if (!creds || !creds.apiKey || !creds.secretKey || !creds.passphrase || curLiq <= 0n) {
+    return unconfigured;
+  }
+
+  const cache = getEligibilityCache();
+  const now = Date.now();
+  if (cache.data && now - cache.fetchedAt < ELIGIBILITY_CACHE_TTL_MS) {
+    return cache.data;
+  }
+  if (cache.inflight) return cache.inflight;
+
+  const task = (async (): Promise<V4OkxEligibilityAudit> => {
+    try {
+      const nextId = await xlayerClient.readContract({
+        address: XLAYER_V4_PM_ADDR,
+        abi: V4_PM_ABI,
+        functionName: "nextTokenId",
+      });
+      const totalIds = Number(nextId) - 1;
+      if (totalIds <= 0) return unconfigured;
+
+      // Scan latest 6,000 V4 NFTs in parallel chunks of 500
+      const startId = Math.max(1, totalIds - 6000);
+      const chunks: bigint[][] = [];
+      for (let i = startId; i <= totalIds; i += 500) {
+        const c: bigint[] = [];
+        for (let j = i; j < Math.min(i + 500, totalIds + 1); j++) c.push(BigInt(j));
+        chunks.push(c);
+      }
+
+      const activeIds: Array<{ id: bigint; liq: bigint }> = [];
+      await Promise.all(
+        chunks.map(async (chunk) => {
+          const res = await xlayerClient.multicall({
+            contracts: chunk.map((id) => ({
+              address: XLAYER_V4_PM_ADDR,
+              abi: V4_PM_ABI,
+              functionName: "getPositionLiquidity" as const,
+              args: [id] as const,
+            })),
+            allowFailure: true,
+          });
+          res.forEach((r, idx) => {
+            if (r.status === "success" && (r.result as bigint) > 0n) {
+              activeIds.push({ id: chunk[idx], liq: r.result as bigint });
+            }
+          });
+        })
+      );
+
+      const walletLiq = new Map<string, bigint>();
+      let inRangeSumL = 0n;
+
+      for (let i = 0; i < activeIds.length; i += 250) {
+        const chunk = activeIds.slice(i, i + 250);
+        const [infoRes, ownerRes] = await Promise.all([
+          xlayerClient.multicall({
+            contracts: chunk.map((x) => ({
+              address: XLAYER_V4_PM_ADDR,
+              abi: V4_PM_ABI,
+              functionName: "getPoolAndPositionInfo" as const,
+              args: [x.id] as const,
+            })),
+            allowFailure: true,
+          }),
+          xlayerClient.multicall({
+            contracts: chunk.map((x) => ({
+              address: XLAYER_V4_PM_ADDR,
+              abi: V4_PM_ABI,
+              functionName: "ownerOf" as const,
+              args: [x.id] as const,
+            })),
+            allowFailure: true,
+          }),
+        ]);
+
+        chunk.forEach((x, idx) => {
+          const ir = infoRes[idx];
+          const or = ownerRes[idx];
+          if (ir.status !== "success" || or.status !== "success") return;
+          const [key, info] = ir.result as unknown as [
+            { currency0: string; currency1: string },
+            bigint,
+          ];
+          const c0 = String(key.currency0).toLowerCase();
+          const c1 = String(key.currency1).toLowerCase();
+          if ((c0 === USDG_ADDR && c1 === USDT0_ADDR) || (c0 === USDT0_ADDR && c1 === USDG_ADDR)) {
+            const { tickLower, tickUpper } = decodeV4PositionTicks(info);
+            if (curTick >= tickLower && curTick < tickUpper) {
+              const owner = String(or.result).toLowerCase();
+              walletLiq.set(owner, (walletLiq.get(owner) ?? 0n) + x.liq);
+              inRangeSumL += x.liq;
+            }
+          }
+        });
+      }
+
+      const topWallets = Array.from(walletLiq.entries())
+        .sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0))
+        .slice(0, 8);
+
+      let ineligibleL = 0n;
+      let checkedWallets = 0;
+      let ineligibleWallets = 0;
+
+      for (const [wallet, liq] of topWallets) {
+        const res = await fetchOkxV6XLayerPoolRewards(wallet, { force: false }).catch(() => null);
+        if (!res || !res.configured || res.error) continue;
+        checkedWallets++;
+        const poolRew = res.pools.find(
+          (p) =>
+            p.investmentId === OKX_USDG_USDT_INV_ID ||
+            /USDG.*USDT|USDT.*USDG/i.test(p.investmentName)
+        );
+        if (!poolRew || poolRew.totalUsd <= 0.005) {
+          ineligibleL += liq;
+          ineligibleWallets++;
+        }
+      }
+
+      if (checkedWallets === 0) return cache.data ?? unconfigured;
+
+      const scannedCoveragePct = roundTo(
+        Math.min(100, (Number(inRangeSumL) / Number(curLiq)) * 100),
+        1
+      );
+      const ineligibleActiveSharePct = roundTo(
+        Math.min(90, (Number(ineligibleL) / Number(curLiq)) * 100),
+        1
+      );
+      const eligibleActiveSharePct = roundTo(Math.max(10, 100 - ineligibleActiveSharePct), 1);
+      const bonusBoostMultiplier = roundTo(100 / eligibleActiveSharePct, 2);
+
+      const result: V4OkxEligibilityAudit = {
+        source: "okx_v6_verified",
+        scannedCoveragePct,
+        ineligibleActiveSharePct,
+        eligibleActiveSharePct,
+        bonusBoostMultiplier,
+        checkedWallets,
+        ineligibleWallets,
+        updatedAt: new Date().toISOString(),
+      };
+      cache.data = result;
+      cache.fetchedAt = Date.now();
+      return result;
+    } catch {
+      return cache.data ?? unconfigured;
+    } finally {
+      cache.inflight = null;
+    }
+  })();
+
+  cache.inflight = task;
+  return task;
+}
+
+// ---------------------------------------------------------------------------
 // 3. APR Modeling, Tactical Advice, Risk Flags & Realistic Score
 // ---------------------------------------------------------------------------
 
@@ -660,19 +888,31 @@ function buildWidthAprRow(
   widthTicks: number,
   raw: RawV4StableSnapshot,
   okxDailyUsd: number,
-  capitalUsd: number
+  capitalUsd: number,
+  okxEligibility?: V4OkxEligibilityAudit
 ): V4WidthAprRow {
   const safeCapital = Math.max(1, capitalUsd);
   const userLiqFloat = (safeCapital * 1e6) / (widthTicks * SQRT_1BP_DIFF);
   const curLiqFloat = Number(raw.curLiq);
 
-  // share = L_user / (curLiq + L_user) === capitalUsd / (depth1bpUsd * w + capitalUsd)
-  const share =
+  // 全池活跃占比（手续费分母：机器人同样分手续费）
+  const feeShare =
     curLiqFloat + userLiqFloat > 0 ? userLiqFloat / (curLiqFloat + userLiqFloat) : 0;
-  const bonusAprPct = ((share * okxDailyUsd * 365) / safeCapital) * 100;
+
+  // OKX 有效补贴分母（剔除已实锤不拿 OKX 补贴的 1-Tick 机器人/非官方入口巨鲸）
+  const eligibleRatio =
+    okxEligibility && okxEligibility.source === "okx_v6_verified"
+      ? Math.max(0.1, Math.min(1, okxEligibility.eligibleActiveSharePct / 100))
+      : 1;
+  const eligibleCurLiqFloat = curLiqFloat * eligibleRatio;
+  const bonusShare =
+    eligibleCurLiqFloat + userLiqFloat > 0
+      ? userLiqFloat / (eligibleCurLiqFloat + userLiqFloat)
+      : 0;
+  const bonusAprPct = ((bonusShare * okxDailyUsd * 365) / safeCapital) * 100;
 
   // Normal/crowded bonus APR if 1bp depth returns to max(current, 24hAgo)
-  const normalDepth1bp = Math.max(raw.depth1bpUsd, raw.depth1bp24hAgoUsd ?? 0);
+  const normalDepth1bp = Math.max(raw.depth1bpUsd, raw.depth1bp24hAgoUsd ?? 0) * eligibleRatio;
   const normalShare =
     normalDepth1bp * widthTicks + safeCapital > 0
       ? safeCapital / (normalDepth1bp * widthTicks + safeCapital)
@@ -703,7 +943,7 @@ function buildWidthAprRow(
   return {
     widthTicks,
     userLiquidity: BigInt(Math.round(userLiqFloat)).toString(),
-    sharePct: roundTo(share * 100, 3),
+    sharePct: roundTo(feeShare * 100, 3),
     bonusAprPct: roundTo(bonusAprPct, 2),
     feeAprPct: roundTo(feeAprPct, 2),
     totalApr: roundTo(totalApr, 2),
@@ -719,9 +959,10 @@ function buildAuditFromSnapshot(
     capitalUsd: number;
     token0Symbol: string;
     token1Symbol: string;
+    okxEligibility?: V4OkxEligibilityAudit;
   }
 ): V4StablePoolAudit {
-  const { okxDailyUsd, capitalUsd, token0Symbol, token1Symbol } = params;
+  const { okxDailyUsd, capitalUsd, token0Symbol, token1Symbol, okxEligibility } = params;
 
   const tickDelta24h = raw.tick24hAgo !== null ? raw.currentTick - raw.tick24hAgo : null;
   const crowdingRatioPct =
@@ -729,9 +970,9 @@ function buildAuditFromSnapshot(
       ? roundTo((raw.depth1bpUsd / raw.depth1bp24hAgoUsd) * 100, 1)
       : null;
 
-  const w1 = buildWidthAprRow(1, raw, okxDailyUsd, capitalUsd);
-  const w5 = buildWidthAprRow(5, raw, okxDailyUsd, capitalUsd);
-  const w10 = buildWidthAprRow(10, raw, okxDailyUsd, capitalUsd);
+  const w1 = buildWidthAprRow(1, raw, okxDailyUsd, capitalUsd, okxEligibility);
+  const w5 = buildWidthAprRow(5, raw, okxDailyUsd, capitalUsd, okxEligibility);
+  const w10 = buildWidthAprRow(10, raw, okxDailyUsd, capitalUsd, okxEligibility);
   const normalCrowdedBonusAprPct = w10.normalCrowdedBonusAprPct;
 
   const peg = buildPegAttribution(raw.cex, raw.currentPrice0In1);
@@ -958,6 +1199,7 @@ function buildAuditFromSnapshot(
       raw.real24hVolEstUsd !== null ? roundTo(raw.real24hVolEstUsd, 2) : null,
     aprByWidth: { w1, w5, w10 },
     normalCrowdedBonusAprPct,
+    ...(okxEligibility ? { okxEligibility } : {}),
     peg,
     reversionDragBps,
     breakevenDays10Tick,
@@ -978,10 +1220,13 @@ export async function fetchV4StablePoolAudit(params: {
   const raw = await getCachedSnapshot(params.poolId);
   if (!raw) return null;
 
+  const okxEligibility = await fetchV4OkxEligibilityAudit(raw.currentTick, raw.curLiq);
+
   return buildAuditFromSnapshot(raw, {
     okxDailyUsd: params.okxDailyUsd,
     capitalUsd: params.capitalUsd,
     token0Symbol: params.token0Symbol ?? "USDG",
     token1Symbol: params.token1Symbol ?? "USDT0",
+    okxEligibility,
   });
 }
