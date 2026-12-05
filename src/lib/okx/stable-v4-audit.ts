@@ -899,20 +899,14 @@ function buildWidthAprRow(
   const feeShare =
     curLiqFloat + userLiqFloat > 0 ? userLiqFloat / (curLiqFloat + userLiqFloat) : 0;
 
-  // OKX 有效补贴分母（剔除已实锤不拿 OKX 补贴的 1-Tick 机器人/非官方入口巨鲸）
-  const eligibleRatio =
-    okxEligibility && okxEligibility.source === "okx_v6_verified"
-      ? Math.max(0.1, Math.min(1, okxEligibility.eligibleActiveSharePct / 100))
-      : 1;
-  const eligibleCurLiqFloat = curLiqFloat * eligibleRatio;
-  const bonusShare =
-    eligibleCurLiqFloat + userLiqFloat > 0
-      ? userLiqFloat / (eligibleCurLiqFloat + userLiqFloat)
-      : 0;
+  // OKX 补贴分母采用全池活跃流动性：新进场鲸鱼在首笔 OKX 结算前也会暂显 $0，
+  // 实盘验证按全池分母计算最贴近真实到账 APR（okxEligibility 仅保留作参考审计展示）
+  void okxEligibility;
+  const bonusShare = feeShare;
   const bonusAprPct = ((bonusShare * okxDailyUsd * 365) / safeCapital) * 100;
 
   // Normal/crowded bonus APR if 1bp depth returns to max(current, 24hAgo)
-  const normalDepth1bp = Math.max(raw.depth1bpUsd, raw.depth1bp24hAgoUsd ?? 0) * eligibleRatio;
+  const normalDepth1bp = Math.max(raw.depth1bpUsd, raw.depth1bp24hAgoUsd ?? 0);
   const normalShare =
     normalDepth1bp * widthTicks + safeCapital > 0
       ? safeCapital / (normalDepth1bp * widthTicks + safeCapital)

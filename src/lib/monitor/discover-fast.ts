@@ -29,7 +29,11 @@ import {
   setSetting,
 } from "../db/settings";
 import { resolveTokens } from "../chains/tokens";
-import type { Address } from "viem";
+import { parseAbi, type Address } from "viem";
+
+const ERC721_BALANCE_ABI = parseAbi([
+  "function balanceOf(address owner) view returns (uint256)",
+]);
 
 /** 单次增量日志回溯的最大区块数（小于 0G 等 RPC 节点的 1000 块单次上限，确保 1 次请求直接返回） */
 const MAX_LOOKBACK_BLOCKS = 950n;
@@ -220,18 +224,35 @@ export async function runFastDiscover(opts: {
             setSetting(walletInitKey, "1");
           } else {
             // 对于新接入的 Uniswap V4 DEX（或 X Layer 等限制 getLogs 跨度的链），
-            // 即使老钱包已有 V3 仓位，仍需在手动扫描或 V4 尚无活跃仓位时通过倒序 Multicall 补扫直持 V4 NFT
-            const v4DexesToCheck = dexes.filter((dex) => {
-              if (dex.type !== "v4") return false;
-              if (opts.forceFullInventory) return true;
-              const hasKnownActive = Array.from(existingByKey.entries()).some(
-                ([k, p]) =>
+            // 先查 1 次极快的 balanceOf(wallet) 与 DB 已知活跃 V4 仓位数对比；
+            // 仅当链上实际持仓数 > DB 已知数（确实有新仓未入库）时，才执行 4,000 ID 倒序 Multicall 补扫
+            const v4DexesToCheck = [];
+            for (const dex of dexes) {
+              if (dex.type !== "v4") continue;
+              let knownActiveCount = 0;
+              for (const [k, p] of existingByKey.entries()) {
+                if (
                   k.startsWith(`${dex.name}:`) &&
                   p.wallet_id === w.id &&
                   p.notify_state !== "closed"
-              );
-              return !hasKnownActive;
-            });
+                ) {
+                  knownActiveCount++;
+                }
+              }
+              if (!opts.forceFullInventory && knownActiveCount > 0) continue;
+              try {
+                const bal = await client.readContract({
+                  address: dex.npm as Address,
+                  abi: ERC721_BALANCE_ABI,
+                  functionName: "balanceOf",
+                  args: [w.address as Address],
+                });
+                if (Number(bal) <= knownActiveCount) continue;
+              } catch {
+                // balanceOf 失败时保守放行补扫
+              }
+              v4DexesToCheck.push(dex);
+            }
             if (v4DexesToCheck.length > 0) {
               const v4Direct = await findDirectPositions(
                 client,

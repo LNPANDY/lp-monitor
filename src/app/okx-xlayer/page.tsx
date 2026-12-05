@@ -1952,13 +1952,12 @@ export default function OkxXLayerPage() {
                       <div className="overflow-x-auto rounded-lg border border-white/10 bg-slate-900/70">
                         {audit.okxEligibility?.source === "okx_v6_verified" &&
                           audit.okxEligibility.ineligibleActiveSharePct >= 5 && (
-                            <div className="flex flex-wrap items-center justify-between gap-1 border-b border-emerald-500/25 bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-200">
+                            <div className="flex flex-wrap items-center justify-between gap-1 border-b border-sky-500/20 bg-sky-500/10 px-2 py-1 text-[10px] text-sky-200">
                               <span className="font-semibold">
-                                🎯 已剔除 {audit.okxEligibility.ineligibleActiveSharePct.toFixed(1)}% 无补贴LP（OKX 补贴实际放大{" "}
-                                {audit.okxEligibility.bonusBoostMultiplier.toFixed(2)}x）
+                                🔍 Top {audit.okxEligibility.checkedWallets} 鲸鱼核验：{audit.okxEligibility.ineligibleWallets} 户暂显 $0（占活跃 {audit.okxEligibility.ineligibleActiveSharePct.toFixed(1)}%，含未首结新仓）
                               </span>
-                              <span className="font-mono text-[9.5px] text-emerald-300/80">
-                                核验 Top {audit.okxEligibility.checkedWallets} 鲸（{audit.okxEligibility.ineligibleWallets} 户无补贴 · 覆盖 {audit.okxEligibility.scannedCoveragePct.toFixed(0)}%）
+                              <span className="font-mono text-[9.5px] text-sky-300/80">
+                                覆盖 {audit.okxEligibility.scannedCoveragePct.toFixed(0)}% · APR 按全池实算
                               </span>
                             </div>
                           )}
