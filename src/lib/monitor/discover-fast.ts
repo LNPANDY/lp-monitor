@@ -218,6 +218,34 @@ export async function runFastDiscover(opts: {
               }
             }
             setSetting(walletInitKey, "1");
+          } else {
+            // 对于新接入的 Uniswap V4 DEX（或 X Layer 等限制 getLogs 跨度的链），
+            // 即使老钱包已有 V3 仓位，仍需在手动扫描或 V4 尚无活跃仓位时通过倒序 Multicall 补扫直持 V4 NFT
+            const v4DexesToCheck = dexes.filter((dex) => {
+              if (dex.type !== "v4") return false;
+              if (opts.forceFullInventory) return true;
+              const hasKnownActive = Array.from(existingByKey.entries()).some(
+                ([k, p]) =>
+                  k.startsWith(`${dex.name}:`) &&
+                  p.wallet_id === w.id &&
+                  p.notify_state !== "closed"
+              );
+              return !hasKnownActive;
+            });
+            if (v4DexesToCheck.length > 0) {
+              const v4Direct = await findDirectPositions(
+                client,
+                w.address as Address,
+                v4DexesToCheck,
+                15
+              );
+              for (const d of v4Direct) {
+                const k = `${d.dexId}:${d.tokenId}`;
+                if (!mergedMap.has(k)) {
+                  mergedMap.set(k, d);
+                }
+              }
+            }
           }
 
           const finalCandidates = [...mergedMap.values()];
